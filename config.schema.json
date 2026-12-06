@@ -1,0 +1,25 @@
+{
+  "pluginAlias": "TimelReadOnly",
+  "pluginType": "platform",
+  "singular": true,
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "default": "Timel"
+      },
+      "controllerId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "outdoor": {
+        "type": "boolean",
+        "default": true
+      }
+    },
+    "required": [
+      "controllerId"
+    ]
+  }
+}
