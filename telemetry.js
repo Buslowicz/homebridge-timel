@@ -83,12 +83,34 @@ function burnerHeating(frame) {
   if (mode === 'STO' || mode === 'OFF') return '0';
 }
 
-function boilerAlarm(frame) {
-  // The public boiler panel recognizes these codes. L is present in
-  // SKZP-02S V2.10 telemetry but is outside that alarm list.
-  const alarms = frame.Alarms;
-  if (typeof alarms !== 'string' || !/^[0A-HLOPR-TUX7]{18}(?:[0A-HLOPR-TUX7]{3})?$/.test(alarms)) return;
-  return /[A-HOPR-TUX7]/.test(alarms) ? '1' : '0';
+// Boiler alarm labels and ordering from Timel's public Polish web panel.
+const alarmLabels = new Map([
+  ['A', 'Przegrzanie kotła'], ['B', 'Przegrzanie palnika'], ['C', 'Zanik płomienia'],
+  ['D', 'Błąd czujnika kotła'], ['E', 'Błąd czujnika podajnika'], ['F', 'Błąd czujnika spalin'],
+  ['G', 'Błąd czujnika mieszacza'], ['H', 'Błąd czujnika CWU'], ['O', 'Błąd czujnika powrotu'],
+  ['P', 'Błąd czujnika pokojowego'], ['R', 'Blokada tłoka'], ['S', 'Blokada tłoka'],
+  ['T', 'Błąd rozpalania'], ['U', 'Niski poziom paliwa'], ['X', 'Wysoka temperatura kotła'],
+  ['7', 'Brak paliwa'],
+]);
+const alarmTextMaxBytes = 256;
+
+function alarmCodes(value) {
+  // L is a telemetry marker outside the panel's boiler alarm list.
+  if (typeof value !== 'string' || (value.length !== 18 && value.length !== 21)) return;
+  const seen = new Set(value);
+  seen.delete('0');
+  seen.delete('L');
+  if ([...seen].some(code => !alarmLabels.has(code))) return;
+  return [...alarmLabels.keys()].filter(code => seen.has(code));
+}
+
+function joinDescriptions(codes) {
+  const labels = codes.map(code => alarmLabels.get(code));
+  const full = labels.join('; ');
+  if (Buffer.byteLength(full) <= alarmTextMaxBytes) return full;
+  // Keep complete labels and reserve room for the omission marker.
+  while (Buffer.byteLength(labels.join('; ') + '; …') > alarmTextMaxBytes) labels.pop();
+  return labels.join('; ') + '; …';
 }
 
 // The flue probe is a Timel PT-1000 rated up to 350 °C.
@@ -98,14 +120,15 @@ const boilerDiagnostics = [
   ['BurnerModulation', 'Burner Modulation (%)', 0, 100,
     { divisor: 1, unit: 'percentage', extract: modulation }],
   ['BurnerHeating', 'Kocioł grzeje', 0, 1, { divisor: 1, boolean: true, extract: burnerHeating }],
-  ['BoilerAlarm', 'Alarm kotła', 0, 1, { divisor: 1, boolean: true, extract: boilerAlarm }],
+  ['BoilerAlarm', 'Alarm kotła', 0, 1, { divisor: 1, boolean: true }],
 ];
 const co1Diagnostics = [
   ['CH1MixTempAct', 'CO1 Supply Temperature (°C)', 0, 100],
   ['CH1MixTempCmd', 'CO1 Supply Target Temperature (°C)', 0, 100],
   ['CH1MixValueAct', 'CO1 Mixing Valve Opening (%)', 0, 100, { divisor: 1, unit: 'percentage' }],
 ];
-const readingDefinitions = [...sensors, ...fuelReadings, ...boilerDiagnostics, ...co1Diagnostics];
+const readingDefinitions = [...sensors, ...fuelReadings,
+  ...boilerDiagnostics.filter(([field]) => field !== 'BoilerAlarm'), ...co1Diagnostics];
 
 class Readings {
   values = new Map();
@@ -121,6 +144,16 @@ class Readings {
         // An authoritative frame with unknown status supersedes a prior state.
         this.values.delete(field);
       }
+    }
+    const codes = alarmCodes(frame.Alarms);
+    const fields = {
+      BoilerAlarm: codes && codes.length > 0,
+      BoilerAlarmCode: codes && (codes.length ? codes.join(', ') : '—'),
+      BoilerAlarmDescription: codes && (codes.length ? joinDescriptions(codes) : 'Brak alarmów'),
+    };
+    for (const [field, value] of Object.entries(fields)) {
+      if (value === undefined) this.values.delete(field);
+      else this.values.set(field, { value, now });
     }
   }
 
@@ -178,4 +211,4 @@ class TimelClient {
   }
 }
 
-module.exports = { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, Readings, TimelClient, CredentialsError };
+module.exports = { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError };

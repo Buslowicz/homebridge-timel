@@ -1,6 +1,6 @@
 'use strict';
 
-const { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, Readings, TimelClient, CredentialsError } = require('./telemetry');
+const { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 const contacts = [
@@ -87,7 +87,27 @@ class Platform {
         map: active => active ? ContactSensorState.CONTACT_NOT_DETECTED : ContactSensorState.CONTACT_DETECTED,
         clearWhenUnavailable: true,
       });
+      if (field === 'BoilerAlarm') this.configureAlarmDetails(service);
       if (!cached) this.api.registerPlatformAccessories(plugin, alias, [accessory]);
+    }
+  }
+
+  configureAlarmDetails(service) {
+    const { hap } = this.api;
+    for (const [field, label] of [['BoilerAlarmCode', 'Kod alarmu'], ['BoilerAlarmDescription', 'Opis alarmu']]) {
+      const uuid = hap.uuid.generate('homebridge-timel/alarm-details/' + field);
+      let characteristic = service.characteristics.find(item => item.UUID === uuid);
+      if (!characteristic) {
+        characteristic = new hap.Characteristic(label, uuid, {
+          format: hap.Formats.STRING,
+          perms: [hap.Perms.PAIRED_READ, hap.Perms.NOTIFY],
+          maxLen: alarmTextMaxBytes,
+        });
+        service.addCharacteristic(characteristic);
+      }
+      characteristic.getDefaultValue = () => null;
+      characteristic.value = null;
+      this.bindReading(field, characteristic, undefined, { clearWhenUnavailable: true });
     }
   }
 

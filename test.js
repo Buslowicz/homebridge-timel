@@ -21,7 +21,7 @@ test('field decoding, ignored frames and independent expiry', () => {
 
 test('each reading enforces inclusive limits and integer string encoding', () => {
   for (const [key, , min, max, { divisor = 100, extract } = {}] of [...sensors, ...fuelReadings, ...boilerDiagnostics, ...co1Diagnostics]) {
-    if (extract) continue;
+    if (extract || key === 'BoilerAlarm') continue;
     for (const [raw, expected] of [[String(min*divisor),min],[String(max*divisor),max],
       [String(min*divisor-1),undefined],[String(max*divisor+1),undefined],
       [false,undefined],[2000,undefined],['2e3',undefined],['20.01',undefined]]) {
@@ -64,6 +64,34 @@ test('burner and alarm indicators match the confirmed panel states and keep unkn
     r.accept({ FrameType: 'SkzpData', DevStatus: status, Alarms: alarms }, 1);
     assert.deepEqual(keys.map(k => r.get(k, 1)), expected);
     assert.deepEqual(keys.map(k => r.get(k, 180_001)), [undefined, undefined, undefined]);
+  }
+});
+
+test('alarm details match panel order and status, deduplicate codes, and bound Polish text', () => {
+  const r = new Readings();
+  const values = now => ['BoilerAlarm', 'BoilerAlarmCode', 'BoilerAlarmDescription'].map(k => r.get(k, now));
+  const accept = (Alarms, now = 1, FrameType = 'SkzpData') => r.accept({ FrameType, Alarms }, now);
+  accept('00C00000000L000000');
+  assert.deepEqual(values(1), [true, 'C', 'Zanik płomienia']);
+  accept('00C0000000LAC00000', 2);
+  assert.deepEqual(values(2), [true, 'A, C', 'Przegrzanie kotła; Zanik płomienia']);
+  accept('00000000000L000000', 3, 'DataSent');
+  assert.deepEqual(values(3), [true, 'A, C', 'Przegrzanie kotła; Zanik płomienia']);
+  accept('00000000000L000000', 4);
+  assert.deepEqual(values(4), [false, '—', 'Brak alarmów']);
+  accept('ABCDEFGHOPRSTUX700', 5);
+  const [present, codes, descriptions] = values(5);
+  assert.equal(present, true);
+  assert.equal(codes, 'A, B, C, D, E, F, G, H, O, P, R, S, T, U, X, 7');
+  assert.ok(Buffer.byteLength(descriptions) <= 256);
+  assert.match(descriptions, /łą|łąd/);
+  assert.match(descriptions, /; …$/);
+  assert.doesNotMatch(descriptions, /�/);
+  assert.deepEqual(values(180_005), [undefined, undefined, undefined]);
+  for (const invalid of [undefined, '000', '00C00000000Z000000']) {
+    accept('00C00000000L000000');
+    accept(invalid, 2);
+    assert.deepEqual(values(2), [undefined, undefined, undefined]);
   }
 });
 
@@ -154,7 +182,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
     }
   }
   const api = { on(){}, platformAccessory:Accessory, hap:{uuid:{generate:s=>s},
-    Service, Characteristic, Categories: { SENSOR: 10 }, Formats: { FLOAT: 'float', BOOL: 'bool' }, Units: { CELSIUS: 'celsius' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
+    Service, Characteristic, Categories: { SENSOR: 10 }, Formats: { FLOAT: 'float', BOOL: 'bool', STRING: 'string' }, Units: { CELSIUS: 'celsius' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
     HapStatusError:Error, HAPStatus:{SERVICE_COMMUNICATION_FAILURE:-70402}},
     registerPlatformAccessories(p,a,items){added.push(...items);},
     unregisterPlatformAccessories(p,a,items){removed.push(...items);} };
@@ -172,6 +200,15 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   };
   const heatingContact = contactAccess(heatingAccessory, 'BurnerHeating');
   const alarmContact = contactAccess(alarmAccessory, 'BoilerAlarm');
+  const alarmService = alarmAccessory.getService(Service.ContactSensor);
+  const alarmDetails = alarmService.characteristics.filter(c => typeof c.UUID === 'string' &&
+    c.UUID.startsWith('homebridge-timel/alarm-details/'));
+  assert.deepEqual(alarmDetails.map(c => [c.displayName, c.props]), [
+    ['Kod alarmu', { format: 'string', perms: ['pr', 'ev'], maxLen: 256 }],
+    ['Opis alarmu', { format: 'string', perms: ['pr', 'ev'], maxLen: 256 }],
+  ]);
+  assert.equal(heatingAccessory.getService(Service.ContactSensor).characteristics.length, 2);
+  for (const c of alarmDetails) assert.throws(c.get);
   for (const contact of [heatingContact, alarmContact]) {
     assert.throws(contact.state.get);
     assert.equal(contact.state.getDefaultValue(), null);
@@ -235,10 +272,12 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.deepEqual([supply.get(), supplyTarget.get(), opening.get()], [36.62, 34.15, 47]);
   assert.equal(heatingContact.state.get(), 1);
   assert.equal(alarmContact.state.get(), 0);
+  assert.deepEqual(alarmDetails.map(c => c.get()), ['—', 'Brak alarmów']);
   first.readings.accept({ FrameType: 'SkzpData', DevStatus: 'STO00000000000',
     Alarms: '00000000000A000000' }, performance.now());
   assert.equal(heatingContact.state.get(), 0);
   assert.equal(alarmContact.state.get(), 1);
+  assert.deepEqual(alarmDetails.map(c => c.get()), ['A', 'Przegrzanie kotła']);
   first.readings.accept({ ...frame, FrameType: 'DataSent' }, performance.now());
   assert.equal(heatingContact.state.get(), 0);
   assert.equal(alarmContact.state.get(), 1);
@@ -276,6 +315,8 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.deepEqual(removed,[added[1]]);
   assert.equal(heatingAccessory.services.length, 1);
   assert.equal(alarmAccessory.services.length, 1);
+  assert.equal(alarmService.characteristics.length, 4);
+  for (const c of alarmDetails) assert.throws(c.get);
   assert.throws(heatingContact.state.get);
   assert.throws(alarmContact.state.get);
   assert.equal(boiler.services.length, 3);

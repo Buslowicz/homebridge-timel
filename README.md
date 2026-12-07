@@ -118,3 +118,9 @@ mode is active or a panel-recognized alarm is present, respectively. Closed
 means the corresponding field confirms a stop or no recognized alarm.
 If a reading is missing, unknown, or stale, the bridge reports it as
 unavailable. The controller itself remains the source for safety alerts.
+
+In **Controller for HomeKit → Accessories → Alarm kotła**, the contact service
+also exposes **Kod alarmu** and **Opis alarmu** as read-only text. Multiple
+codes are listed in panel order. A long description ends with an ellipsis
+when it reaches the HomeKit text limit. A confirmed clear state shows **—**
+and **Brak alarmów**. Missing, invalid and stale readings are unavailable.
