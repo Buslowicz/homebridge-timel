@@ -59,12 +59,19 @@ const sensors = [
   ['CH1RoomTempAct', 'CO1', -20, 65],
 ];
 
+// Timel sends hundredths of a kilogram, the same encoding used by the fuel dashboard.
+const fuelReadings = [
+  ['Bu24hFuel', 'Fuel Used Last 24 Hours (kg)', 0, 10_000],
+  ['BuTotalFuel', 'Total Fuel Used (kg)', 0, 100_000_000],
+];
+const readingDefinitions = [...sensors, ...fuelReadings];
+
 class Readings {
   values = new Map();
 
   accept(frame, now) {
     if (frame?.FrameType !== 'SkzpData') return;
-    for (const [field, , min, max] of sensors) {
+    for (const [field, , min, max] of readingDefinitions) {
       const raw = frame[field];
       if (typeof raw !== 'string' || !/^-?\d+$/.test(raw)) continue;
       const value = Number(raw) / 100;
@@ -126,4 +133,4 @@ class TimelClient {
   }
 }
 
-module.exports = { sensors, Readings, TimelClient, CredentialsError };
+module.exports = { sensors, fuelReadings, Readings, TimelClient, CredentialsError };

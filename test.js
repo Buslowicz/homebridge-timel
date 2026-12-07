@@ -2,9 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Readings, TimelClient, sensors } = require('./telemetry');
+const { Readings, TimelClient, sensors, fuelReadings } = require('./telemetry');
 const frame = { FrameType: 'SkzpData', BoilerTempAct: '6125', WeaTempAct: '-725',
-  DHWTempAct: '4850', CH1RoomTempAct: '2000', DevStatus: 99, Alarms: 42 };
+  DHWTempAct: '4850', CH1RoomTempAct: '2000', Bu24hFuel: '0', BuTotalFuel: '123456', DevStatus: 99, Alarms: 42 };
 
 test('field decoding, ignored frames and independent expiry', () => {
   const r = new Readings();
@@ -18,8 +18,8 @@ test('field decoding, ignored frames and independent expiry', () => {
   assert.deepEqual(sensors.map(([key]) => r.get(key, 180100)), [0, undefined, undefined, undefined]);
 });
 
-test('each sensor enforces inclusive limits and integer string encoding', () => {
-  for (const [key, , min, max] of sensors) {
+test('each reading enforces inclusive limits and integer string encoding', () => {
+  for (const [key, , min, max] of [...sensors, ...fuelReadings]) {
     for (const [raw, expected] of [[String(min*100),min],[String(max*100),max],
       [String(min*100-1),undefined],[String(max*100+1),undefined],
       [false,undefined],[2000,undefined],['2e3',undefined],['20.01',undefined]]) {
@@ -77,22 +77,42 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
     Platform = klass;
   }});
   const added = [], removed = [];
+  class Characteristic {
+    static CurrentTemperature = 'CurrentTemperature';
+    static StatusFault = 'StatusFault';
+    constructor(displayName, uuid, props) { Object.assign(this, { displayName, UUID: uuid, props }); }
+    setProps(props) { this.props = props; }
+    onGet(get) { this.get = get; }
+    updateValue(value) { this.value = value; }
+  }
+  class Service {
+    static TemperatureSensor = 'TemperatureSensor';
+    characteristics = [];
+    constructor(displayName, uuid) { Object.assign(this, { displayName, UUID: uuid }); }
+    addCharacteristic(characteristic) {
+      assert.ok(!this.characteristics.some(item => item.UUID === characteristic.UUID));
+      this.characteristics.push(characteristic);
+      return characteristic;
+    }
+    getCharacteristic(uuid) {
+      return this.characteristics.find(c => c.UUID === uuid)
+        ?? this.addCharacteristic(new Characteristic(uuid, uuid));
+    }
+    setPrimaryService(primary) { this.primary = primary; }
+  }
   class Accessory {
+    services = [];
     constructor(name, uuid) { this.displayName = name; this.UUID = uuid; }
-    getService() { return this.service; }
-    addService(type) {
-      assert.equal(type, 'TemperatureSensor');
-      const chars = new Map();
-      this.service = { getCharacteristic(key) {
-        assert.ok(['CurrentTemperature','StatusFault'].includes(key));
-        if (!chars.has(key)) chars.set(key, {setProps(p){this.props=p;},onGet(fn){this.get=fn;},updateValue(v){this.value=v;}});
-        return chars.get(key);
-      }};
-      return this.service;
+    getService(uuid) { return this.services.find(item => item.UUID === uuid); }
+    addService(type, name) {
+      const service = type instanceof Service ? type : new Service(name, type);
+      assert.ok(!this.getService(service.UUID));
+      this.services.push(service);
+      return service;
     }
   }
   const api = { on(){}, platformAccessory:Accessory, hap:{uuid:{generate:s=>s},
-    Service:{TemperatureSensor:'TemperatureSensor'}, Characteristic:{CurrentTemperature:'CurrentTemperature',StatusFault:'StatusFault'},
+    Service, Characteristic, Formats: { FLOAT: 'float' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
     HapStatusError:Error, HAPStatus:{SERVICE_COMMUNICATION_FAILURE:-70402}},
     registerPlatformAccessories(p,a,items){added.push(...items);},
     unregisterPlatformAccessories(p,a,items){removed.push(...items);} };
@@ -100,19 +120,51 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   first.configureSensors();
   first.refresh();
   assert.deepEqual(added.map(a=>a.displayName), ['Boiler','Outdoor','CWU','CO1']);
-  for (const ch of first.channels) {
-    assert.throws(ch.temp.get);
-    assert.equal(ch.fault.value, 1);
-  }
+  const [boiler, ...otherAccessories] = added;
+  assert.equal(boiler.UUID, 'homebridge-timel-readonly/abc/BoilerTempAct');
+  assert.equal(boiler.getService(Service.TemperatureSensor).primary, true);
+  assert.ok(otherAccessories.every(accessory => accessory.services.length === 1));
+  const fuel = boiler.getService('homebridge-timel/fuel-usage');
+  const [daily, total] = fuel.characteristics;
+  assert.equal(fuel.displayName, 'Timel Fuel Usage');
+  assert.deepEqual(fuel.characteristics.map(c => [c.UUID, c.displayName]), [
+    ['homebridge-timel/fuel-usage/Bu24hFuel', 'Fuel Used Last 24 Hours (kg)'],
+    ['homebridge-timel/fuel-usage/BuTotalFuel', 'Total Fuel Used (kg)'],
+  ]);
+  assert.ok(fuel.characteristics.every(c => c.props.format === 'float' &&
+    JSON.stringify(c.props.perms) === JSON.stringify(['pr', 'ev'])));
+
+  const temperatureChannels = first.channels.filter(c => c.fault);
+  for (const ch of first.channels) assert.throws(ch.characteristic.get);
+  assert.deepEqual(temperatureChannels.map(c => c.fault.value), [1, 1, 1, 1]);
   first.readings.accept(frame, performance.now());
   first.refresh();
-  assert.deepEqual(first.channels.map(c=>c.temp.get()), [61.25,-7.25,48.5,20]);
-  assert.deepEqual(first.channels.map(c=>c.fault.value), [0,0,0,0]);
+  assert.deepEqual(temperatureChannels.map(c => c.characteristic.get()), [61.25, -7.25, 48.5, 20]);
+  assert.deepEqual(temperatureChannels.map(c => c.fault.value), [0, 0, 0, 0]);
+  assert.equal(daily.get(), 0);
+  assert.equal(total.get(), 1234.56);
+
+  const expired = performance.now() - 180_001;
+  first.readings.accept(frame, expired);
+  for (const type of ['DataToSend', 'DataSent', 'Unknown']) {
+    first.readings.accept({ ...frame, FrameType: type, Bu24hFuel: '900' }, performance.now());
+  }
+  first.readings.accept({ FrameType: 'SkzpData', BuTotalFuel: '123500', Bu24hFuel: '' }, performance.now());
+  first.refresh();
+  assert.throws(daily.get);
+  assert.ok(daily.value instanceof Error);
+  assert.equal(total.get(), 1235);
+
   const restarted = new Platform({}, {controllerId:'abc', outdoor:false}, api);
   added.forEach(a=>restarted.configureAccessory(a));
   restarted.configureSensors();
   assert.equal(added.length,4);
   assert.deepEqual(removed,[added[1]]);
+  assert.equal(boiler.services.length, 2);
+  assert.deepEqual(fuel.characteristics, [daily, total]);
+  assert.throws(total.get);
+  restarted.readings.accept({ ...frame, Bu24hFuel: '345' }, performance.now());
+  assert.equal(daily.get(), 3.45);
 });
 
 test('credential file overrides environment and sends secrets only to HTTPS login', async t => {

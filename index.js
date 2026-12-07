@@ -1,6 +1,6 @@
 'use strict';
 
-const { sensors, Readings, TimelClient, CredentialsError } = require('./telemetry');
+const { sensors, fuelReadings, Readings, TimelClient, CredentialsError } = require('./telemetry');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 
@@ -44,19 +44,51 @@ class Platform {
         ?? accessory.addService(hap.Service.TemperatureSensor, name);
       const temp = service.getCharacteristic(C.CurrentTemperature);
       temp.setProps({ minValue, maxValue, minStep: 0.01 });
-      const getValue = () => this.readings.get(field, performance.now());
-      temp.onGet(() => {
-        const value = getValue();
-        if (value === undefined) throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-        return value;
-      });
       const fault = service.getCharacteristic(C.StatusFault);
-      fault.onGet(() => Number(getValue() === undefined));
-      this.channels.push({ temp, fault, getValue, previous: null });
+      this.bindReading(field, temp, fault);
+      if (field === 'BoilerTempAct') {
+        service.setPrimaryService(true);
+        this.configureFuel(accessory);
+      }
       if (!existing) this.api.registerPlatformAccessories(plugin, alias, [accessory]);
     }
     if (this.cached.size) this.api.unregisterPlatformAccessories(plugin, alias, [...this.cached.values()]);
     this.cached.clear();
+  }
+
+  configureFuel(accessory) {
+    const { hap } = this.api;
+    const serviceUuid = hap.uuid.generate('homebridge-timel/fuel-usage');
+    let service = accessory.services.find(item => item.UUID === serviceUuid);
+    if (!service) {
+      service = new hap.Service('Timel Fuel Usage', serviceUuid);
+      accessory.addService(service);
+    }
+    for (const [field, label, minValue, maxValue] of fuelReadings) {
+      const uuid = hap.uuid.generate('homebridge-timel/fuel-usage/' + field);
+      let characteristic = service.characteristics.find(item => item.UUID === uuid);
+      if (!characteristic) {
+        characteristic = new hap.Characteristic(label, uuid, {
+          format: hap.Formats.FLOAT,
+          perms: [hap.Perms.PAIRED_READ, hap.Perms.NOTIFY],
+          minValue, maxValue, minStep: 0.01,
+        });
+        service.addCharacteristic(characteristic);
+      }
+      this.bindReading(field, characteristic);
+    }
+  }
+
+  bindReading(field, characteristic, fault) {
+    const getValue = () => this.readings.get(field, performance.now());
+    const { HapStatusError, HAPStatus } = this.api.hap;
+    characteristic.onGet(() => {
+      const value = getValue();
+      if (value === undefined) throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      return value;
+    });
+    fault?.onGet(() => Number(getValue() === undefined));
+    this.channels.push({ characteristic, fault, getValue, previous: null });
   }
 
   refresh() {
@@ -64,9 +96,9 @@ class Platform {
       const value = channel.getValue();
       if (value === channel.previous) continue;
       channel.previous = value;
-      channel.fault.updateValue(Number(value === undefined));
+      channel.fault?.updateValue(Number(value === undefined));
       const { HapStatusError, HAPStatus } = this.api.hap;
-      channel.temp.updateValue(value ?? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE));
+      channel.characteristic.updateValue(value ?? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE));
     }
   }
 

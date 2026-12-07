@@ -69,3 +69,16 @@ Pushes to main and manual runs on main test and pack the runtime, smoke-test an 
 Run `npm test` and `npm run build` in the source directory. Build checks JavaScript syntax and produces an installable npm tarball containing the source, schema and synthetic tests. No dependencies are required to run the tests. API and Homebridge doubles exercise v0.1 without a device or live service. End-to-end Homebridge, Apple Home, network login, actual response envelopes and hardware behaviour require local verification.
 
 Future design: CWU could become a HeaterCooler and CO1 a temperature dial without a power control. Boiler activity and alarms need independently validated mappings before adding sensors. DevStatus and Alarms are ignored in v0.1.
+
+## Fuel readings in Controller for HomeKit
+
+Open **Accessories → Boiler → Timel Fuel Usage** in Controller for HomeKit.
+The service exposes two read-only values, **Fuel Used Last 24 Hours (kg)** and
+**Total Fuel Used (kg)**. They come from the controller’s rolling 24-hour and
+cumulative fuel counters, respectively. A valid zero displays as zero. Readings
+become unavailable after three minutes without a valid update for that field.
+
+The fuel service is added to the existing Boiler accessory. Restart Homebridge
+after upgrading so it publishes the added service. The Boiler accessory retains
+its identity and its primary temperature service. Custom service and field names
+may be presented differently by HomeKit apps and versions.
