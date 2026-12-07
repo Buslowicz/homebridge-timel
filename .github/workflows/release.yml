@@ -128,7 +128,7 @@ jobs:
           set -euo pipefail
           name=@buslowicz/homebridge-timel
           registry=https://npm.pkg.github.com
-          archive="release/buslowicz-homebridge-timel-$VERSION.tgz"
+          archive="./release/buslowicz-homebridge-timel-$VERSION.tgz"
           (cd release && sha256sum -c SHA256SUMS)
           expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
           if existing=$(npm view "$name@$VERSION" dist.integrity --registry "$registry" 2>"$RUNNER_TEMP/npm-view"); then
