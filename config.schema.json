@@ -16,6 +16,12 @@
       "outdoor": {
         "type": "boolean",
         "default": true
+      },
+      "credentialsFile": {
+        "title": "Credentials file (optional)",
+        "type": "string",
+        "pattern": "^/",
+        "description": "Absolute path to a service-owned Timel JSON credentials file with mode 0600 or stricter. Overrides the environment pair."
       }
     },
     "required": [

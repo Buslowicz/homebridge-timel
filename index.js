@@ -1,6 +1,6 @@
 'use strict';
 
-const { sensors, Readings, TimelClient } = require('./telemetry');
+const { sensors, Readings, TimelClient, CredentialsError } = require('./telemetry');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 
@@ -13,7 +13,7 @@ class Platform {
 
   constructor(log, config, api) {
     Object.assign(this, { log, config, api });
-    this.client = new TimelClient(config.controllerId);
+    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile);
     api.on('didFinishLaunching', () => {
       this.configureSensors();
       this.refresh();
@@ -76,9 +76,10 @@ class Platform {
       if (this.stopped) return;
       this.readings.accept(frame, performance.now());
       this.delay = 30000;
-    } catch {
+    } catch (error) {
       if (this.stopped) return;
       this.delay = Math.min(this.delay * 2, 300000);
+      if (error instanceof CredentialsError) this.log.warn(error.message);
       this.log.warn('Timel telemetry unavailable. Retrying in %d seconds.', this.delay / 1000);
     }
     this.refresh();

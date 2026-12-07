@@ -114,3 +114,59 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(added.length,4);
   assert.deepEqual(removed,[added[1]]);
 });
+
+test('credential file overrides environment and sends secrets only to HTTPS login', async t => {
+  const { mkdtemp, writeFile, rm } = require('node:fs/promises');
+  const dir = await mkdtemp(require('node:path').join(require('node:os').tmpdir(), 'timel-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = dir + '/credentials.json';
+  const credentials = { email: 'file@example.invalid', password: 'file-fixture' };
+  await writeFile(path, JSON.stringify(credentials), { mode: 0o600 });
+  let calls = 0;
+  const client = new TimelClient('abc', { TIMEL_EMAIL: 'env', TIMEL_PASSWORD: 'env' }, async (url, options) => {
+    calls++;
+    if (options.method === 'POST') {
+      assert.equal(url, 'https://e.timel.pl/api/auth/login');
+      assert.deepEqual(JSON.parse(options.body), credentials);
+      return Response.json({ token: 'fixture' });
+    }
+    assert.equal(options.body, undefined);
+    assert.deepEqual(options.headers, { Authorization: 'Bearer fixture' });
+    return Response.json(frame);
+  }, path);
+  assert.deepEqual(await client.read(), frame);
+  assert.equal(calls, 2);
+});
+
+test('invalid explicit files never fall back or make a network request', async t => {
+  const { mkdtemp, writeFile, symlink, rm } = require('node:fs/promises');
+  const dir = await mkdtemp(require('node:path').join(require('node:os').tmpdir(), 'timel-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fixture = '{"email":"fixture@example.invalid","password":"test-secret"}';
+  const fixtures = [
+    ['readable.json', fixture, 0o644, /ownership/],
+    ['broken.json', 'test-secret invalid JSON', 0o600, /invalid JSON/],
+    ['missing.json', '{"email":"fixture@example.invalid"}', 0o600, /complete email/],
+    ['large.json', 'x'.repeat(4097), 0o600, /size checks/],
+    ['target.json', fixture, 0o600, null],
+  ];
+  for (const [name, content, mode] of fixtures) await writeFile(dir + '/' + name, content, { mode });
+  // Ensure the permissive fixture remains permissive under a restrictive test runner umask.
+  await require('node:fs/promises').chmod(dir + '/readable.json', 0o644);
+  await symlink(dir + '/target.json', dir + '/link.json');
+  let calls = 0;
+  const request = () => { calls++; };
+  const env = { TIMEL_EMAIL: 'env', TIMEL_PASSWORD: 'env' };
+  for (const [path, message] of [
+    ...fixtures.filter(entry => entry[3]).map(([name, , , reason]) => [dir + '/' + name, reason]),
+    [dir + '/link.json', /inaccessible/], [dir, /type/], ['relative.json', /absolute/],
+  ]) {
+    await assert.rejects(new TimelClient('abc', env, request, path).read(), error => {
+      assert.match(error.message, message);
+      assert.doesNotMatch(error.message, /test-secret|fixture@example|\.json/);
+      return true;
+    });
+  }
+  await assert.rejects(new TimelClient('abc', { TIMEL_EMAIL: 'env' }, request).read(), /complete email/);
+  assert.equal(calls, 0);
+});

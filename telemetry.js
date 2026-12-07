@@ -1,5 +1,57 @@
 'use strict';
 
+const { constants } = require('node:fs');
+const { open } = require('node:fs/promises');
+const { isAbsolute } = require('node:path');
+
+const maxCredentialsBytes = 4096;
+
+class CredentialsError extends Error {}
+
+function credentialPair(email, password) {
+  if (typeof email !== 'string' || !email.trim() ||
+      typeof password !== 'string' || !password.trim()) {
+    throw new CredentialsError('Timel credentials require a complete email and password pair.');
+  }
+  return { email, password };
+}
+
+async function readCredentialsFile(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) ||
+      typeof process.geteuid !== 'function' || !constants.O_NOFOLLOW) {
+    throw new CredentialsError('Timel credentials file requires an absolute path and POSIX file protection.');
+  }
+  let data;
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.uid !== process.geteuid() || (stat.mode & 0o077) ||
+          stat.size > maxCredentialsBytes) throw new Error();
+      const buffer = Buffer.alloc(maxCredentialsBytes + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, null);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset > maxCredentialsBytes) throw new Error();
+      data = buffer.toString('utf8', 0, offset);
+    } finally {
+      await file.close();
+    }
+  } catch {
+    throw new CredentialsError('Timel credentials file is inaccessible or fails ownership, type, mode, or size checks.');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    throw new CredentialsError('Timel credentials file contains invalid JSON.');
+  }
+  return credentialPair(parsed?.email, parsed?.password);
+}
+
 const sensors = [
   ['BoilerTempAct', 'Boiler', 0, 100],
   ['WeaTempAct', 'Outdoor', -55, 65],
@@ -28,11 +80,12 @@ class Readings {
 
 class TimelClient {
   #token;
-  constructor(id, env = process.env, request = fetch) {
+  constructor(id, env = process.env, request = fetch, credentialsFile) {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) throw Error('Invalid controller ID');
     this.id = id;
     this.env = env;
     this.request = request;
+    this.credentialsFile = credentialsFile;
   }
 
   async call(path, options) {
@@ -42,8 +95,9 @@ class TimelClient {
   }
 
   async login() {
-    const { TIMEL_EMAIL: email, TIMEL_PASSWORD: password } = this.env;
-    if (!email || !password) throw Error('Missing local credentials');
+    const { email, password } = this.credentialsFile === undefined
+      ? credentialPair(this.env.TIMEL_EMAIL, this.env.TIMEL_PASSWORD)
+      : await readCredentialsFile(this.credentialsFile);
     const res = await this.call('auth/login', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password }),
@@ -72,5 +126,4 @@ class TimelClient {
   }
 }
 
-module.exports = { sensors, Readings, TimelClient };
-
+module.exports = { sensors, Readings, TimelClient, CredentialsError };

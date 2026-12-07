@@ -28,8 +28,8 @@ When upgrading from the unscoped v0.1.0 package, remove that package before enab
 ## Local configuration and archive installation
 
 1. On the Raspberry Pi, confirm the Homebridge service account, Node version and plugin installation prefix. Use Homebridge 2.x and Node 22.12+, 24.x or 26.x within the supported major lines. See [Homebridge v2 guidance](https://github.com/homebridge/homebridge/wiki/Updating-To-Homebridge-v2.0) and the [dynamic platform template](https://github.com/homebridge/homebridge-plugin-template).
-2. Download the versioned .tgz and SHA256SUMS from [GitHub Releases](https://github.com/Buslowicz/homebridge-timel/releases) to that host. In the download directory, run `sha256sum -c SHA256SUMS`. The release archive is available without a GitHub login. From the Homebridge service environment, run `npm install --global --offline --ignore-scripts /absolute/path/buslowicz-homebridge-timel-0.1.1.tgz` using the service's npm prefix. Confirm the UI lists the plugin after a restart.
-3. Set TIMEL_EMAIL and TIMEL_PASSWORD privately in the **service** environment. For a Pi managed by systemd use an owner-only EnvironmentFile referenced in its unit override. For a Mac managed by launchd use the service launch configuration with restricted permissions. Apply the service manager's reload/restart procedure. An interactive shell export generally does not reach a background service. Restrict credential files to the service owner or administrator (0600), protect backups, and keep secrets out of config.json, shell command history, chat and source control.
+2. Download the versioned .tgz and SHA256SUMS from [GitHub Releases](https://github.com/Buslowicz/homebridge-timel/releases) to that host. In the download directory, run `sha256sum -c SHA256SUMS`. The release archive is available without a GitHub login. From the Homebridge service environment, run `npm install --global --offline --ignore-scripts /absolute/path/buslowicz-homebridge-timel-VERSION.tgz` using the service's npm prefix. Confirm the UI lists the plugin after a restart.
+3. Set `credentialsFile` as described below, or set TIMEL_EMAIL and TIMEL_PASSWORD privately in the **service** environment. For a Pi managed by systemd use an owner-only EnvironmentFile referenced in its unit override. For a Mac managed by launchd use the service launch configuration with restricted permissions. Apply the service manager's reload/restart procedure. An interactive shell export generally does not reach a background service. Restrict credential files to the service owner or administrator (0600), protect backups, and keep secrets out of config.json, shell command history, chat and source control.
 4. Add this object to the Homebridge config platforms array, replacing the example ID locally. Set outdoor to false if Aqara already supplies the outdoor temperature.
 
 ```json
@@ -37,6 +37,28 @@ When upgrading from the unscoped v0.1.0 package, remove that package before enab
 ```
 
 5. Enable the plugin's child bridge in Homebridge UI, save, restart, then pair the child bridge using its QR code. See [child bridges](https://github.com/homebridge/homebridge/wiki/Child-Bridges). Verify temperatures against the Timel panel, including units and outdoor sign, check accessory identity after restart and confirm stale behaviour during a telemetry interruption. If the sensor remains unavailable, first check the service environment, ID and JSON envelope locally. Keep credentials and raw panel responses private.
+
+## Timel credentials without sudo
+
+Run the setup as the Homebridge service user. Check with `id -un`. Choose a writable private directory outside Homebridge UI backup data if your Pi provides one. If you use a directory under `/var/lib/homebridge`, treat backups as potentially containing the credential file and protect any backup or export accordingly.
+
+The following example uses the current absolute directory. First confirm it is an appropriate location, then use a private editor session with terminal recording and screen sharing disabled.
+
+```sh
+umask 077
+mkdir -m 700 .timel-private
+nano "$PWD/.timel-private/credentials.json"
+```
+
+Enter this JSON in the editor, replacing the placeholders with your own values. Save and close the editor. Use JSON escapes for any quotes or backslashes in a value.
+
+```json
+{"email":"YOUR_TIMEL_EMAIL","password":"YOUR_TIMEL_PASSWORD"}
+```
+
+The file must be a regular file up to 4 KiB, owned by the service user, with mode 0600 or stricter. The file itself cannot be a symlink. Keep its directory private. Add only its absolute path as `credentialsFile` in the existing Timel platform configuration, then restart the existing child bridge. Its pairing and sensor IDs are unchanged. Keep the values out of shell commands, logs, Git, Homebridge configuration, and chat.
+
+An explicit `credentialsFile` takes precedence over both environment variables. Invalid or unreadable files stop authentication and log a generic reason. When the path is omitted, both `TIMEL_EMAIL` and `TIMEL_PASSWORD` must be set in the service environment.
 
 ## Release automation
 
