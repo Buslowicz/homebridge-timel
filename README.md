@@ -98,3 +98,14 @@ Open **Accessories → CO1 → Timel CO1 Diagnostics** for the read-only
 Temperature (°C)**, and **CO1 Mixing Valve Opening (%)**. The existing CO1
 room temperature remains the primary service. Each reading becomes unavailable
 after three minutes without a valid update for that field.
+
+### Boiler status indicators
+
+**Kocioł grzeje** reports the controller's active burner modes (MOD or PRA)
+and stopped modes (STO or OFF). Other modes are unavailable. It does not
+measure a flame or heat output. **Alarm kotła** reports alarms recognized by
+the official Timel panel. A status containing only zeroes and the unclassified
+marker L has no panel-recognized alarm. Missing, malformed or unknown codes
+make the alarm reading unavailable. The decoding follows the
+[public Timel panel](https://e.timel.pl/). Use the controller itself for
+safety alerts.

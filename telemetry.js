@@ -64,12 +64,31 @@ const fuelReadings = [
   ['Bu24hFuel', 'Fuel Used Last 24 Hours (kg)', 0, 10_000],
   ['BuTotalFuel', 'Total Fuel Used (kg)', 0, 100_000_000],
 ];
-function modulation(frame) {
-  // Timel's panel reads positions 4–6 as the modulation percentage.
-  // Accept complete SKZP-02 status records and known modes only.
+function burnerStatus(frame) {
+  // The public panel reads the mode and modulation from positions 1–3
+  // and 4–6. Require the complete SKZP-02 status and a recognized mode.
   const status = frame.DevStatus;
   if (typeof status !== 'string') return;
-  return /^(?:MOD|PRA|STO|CZU|ROZ|WYG|OFF|KON|PAU|STA|DOP)([0-9]{3})[0-9]{3}[01]{5}$/.exec(status)?.[1];
+  const match = /^(MOD|PRA|STO|CZU|ROZ|WYG|OFF|KON|PAU|STA|DOP)([0-9]{3})[0-9]{3}[01]{5}$/.exec(status);
+  if (match && Number(match[2]) <= 100) return match;
+}
+
+function modulation(frame) {
+  return burnerStatus(frame)?.[2];
+}
+
+function burnerHeating(frame) {
+  const mode = burnerStatus(frame)?.[1];
+  if (mode === 'MOD' || mode === 'PRA') return '1';
+  if (mode === 'STO' || mode === 'OFF') return '0';
+}
+
+function boilerAlarm(frame) {
+  // The public boiler panel recognizes these codes. L is present in
+  // SKZP-02S V2.10 telemetry but is outside that alarm list.
+  const alarms = frame.Alarms;
+  if (typeof alarms !== 'string' || !/^[0A-HLOPR-TUX7]{18}(?:[0A-HLOPR-TUX7]{3})?$/.test(alarms)) return;
+  return /[A-HOPR-TUX7]/.test(alarms) ? '1' : '0';
 }
 
 // The flue probe is a Timel PT-1000 rated up to 350 °C.
@@ -78,6 +97,8 @@ const boilerDiagnostics = [
   ['ExhaustTempAct', 'Flue Gas Temperature (°C)', 0, 350],
   ['BurnerModulation', 'Burner Modulation (%)', 0, 100,
     { divisor: 1, unit: 'percentage', extract: modulation }],
+  ['BurnerHeating', 'Kocioł grzeje', 0, 1, { divisor: 1, boolean: true, extract: burnerHeating }],
+  ['BoilerAlarm', 'Alarm kotła', 0, 1, { divisor: 1, boolean: true, extract: boilerAlarm }],
 ];
 const co1Diagnostics = [
   ['CH1MixTempAct', 'CO1 Supply Temperature (°C)', 0, 100],
@@ -91,11 +112,11 @@ class Readings {
 
   accept(frame, now) {
     if (frame?.FrameType !== 'SkzpData') return;
-    for (const [field, , min, max, { divisor = 100, extract } = {}] of readingDefinitions) {
+    for (const [field, , min, max, { divisor = 100, extract, boolean = false } = {}] of readingDefinitions) {
       const raw = extract ? extract(frame) : frame[field];
       if (typeof raw !== 'string' || !/^-?\d+$/.test(raw)) continue;
       const value = Number(raw) / divisor;
-      if (value >= min && value <= max) this.values.set(field, { value, now });
+      if (value >= min && value <= max) this.values.set(field, { value: boolean ? value === 1 : value, now });
     }
   }
 

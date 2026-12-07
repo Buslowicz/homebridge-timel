@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { Readings, TimelClient, sensors, fuelReadings, boilerDiagnostics, co1Diagnostics } = require('./telemetry');
 const frame = { FrameType: 'SkzpData', BoilerTempAct: '6125', WeaTempAct: '-725',
   DHWTempAct: '4850', CH1RoomTempAct: '2000', Bu24hFuel: '0', BuTotalFuel: '123456', BoilerTempCmd: '5732', ExhaustTempAct: '15678', CH1MixTempAct: '3662', CH1MixTempCmd: '3415',
-  CH1MixValueAct: '47', DevStatus: 'MOD04703110100', Alarms: 42 };
+  CH1MixValueAct: '47', DevStatus: 'MOD04703110100', Alarms: '00000000000L000000' };
 
 test('field decoding, ignored frames and independent expiry', () => {
   const r = new Readings();
@@ -20,8 +20,8 @@ test('field decoding, ignored frames and independent expiry', () => {
 });
 
 test('each reading enforces inclusive limits and integer string encoding', () => {
-  for (const [key, , min, max, { divisor = 100 } = {}] of [...sensors, ...fuelReadings, ...boilerDiagnostics, ...co1Diagnostics]) {
-    if (key === 'BurnerModulation') continue;
+  for (const [key, , min, max, { divisor = 100, extract } = {}] of [...sensors, ...fuelReadings, ...boilerDiagnostics, ...co1Diagnostics]) {
+    if (extract) continue;
     for (const [raw, expected] of [[String(min*divisor),min],[String(max*divisor),max],
       [String(min*divisor-1),undefined],[String(max*divisor+1),undefined],
       [false,undefined],[2000,undefined],['2e3',undefined],['20.01',undefined]]) {
@@ -43,6 +43,27 @@ test('burner modulation requires a complete recognized status in a full frame', 
     readings.accept({ FrameType: 'SkzpData', DevStatus: status, BurnerModulation: '50' }, 0);
     assert.equal(readings.get('BurnerModulation', 1), expected);
     assert.equal(readings.get('BurnerModulation', 180_000), undefined);
+  }
+});
+
+test('burner and alarm indicators match the confirmed panel states and keep unknown unavailable', () => {
+  for (const [status, alarms, expected] of [
+    ['MOD06904411000', '00000000000L000000', [69, true, false]],
+    ['PRA03102011000', '00000000000A000000', [31, true, true]],
+    ['STO00000000000', '000000000000000000', [0, false, false]],
+    ['OFF00000000000', '000000000000000000007', [0, false, true]],
+    ['CZU00000000000', '00000000000?000000', [0, undefined, undefined]],
+    ['ROZ04409900000', '0', [44, undefined, undefined]],
+    ['NEW00000000000', undefined, [undefined, undefined, undefined]],
+    ['MOD', '00000000000Z000000', [undefined, undefined, undefined]],
+  ]) {
+    const r = new Readings();
+    const keys = ['BurnerModulation', 'BurnerHeating', 'BoilerAlarm'];
+    r.accept({ ...frame, FrameType: 'DataToSend' }, 0);
+    assert.deepEqual(keys.map(k => r.get(k, 0)), [undefined, undefined, undefined]);
+    r.accept({ FrameType: 'SkzpData', DevStatus: status, Alarms: alarms }, 1);
+    assert.deepEqual(keys.map(k => r.get(k, 1)), expected);
+    assert.deepEqual(keys.map(k => r.get(k, 180_001)), [undefined, undefined, undefined]);
   }
 });
 
@@ -128,7 +149,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
     }
   }
   const api = { on(){}, platformAccessory:Accessory, hap:{uuid:{generate:s=>s},
-    Service, Characteristic, Formats: { FLOAT: 'float' }, Units: { CELSIUS: 'celsius' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
+    Service, Characteristic, Formats: { FLOAT: 'float', BOOL: 'bool' }, Units: { CELSIUS: 'celsius' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
     HapStatusError:Error, HAPStatus:{SERVICE_COMMUNICATION_FAILURE:-70402}},
     registerPlatformAccessories(p,a,items){added.push(...items);},
     unregisterPlatformAccessories(p,a,items){removed.push(...items);} };
@@ -151,7 +172,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
     JSON.stringify(c.props.perms) === JSON.stringify(['pr', 'ev'])));
 
   const diagnostics = boiler.getService('homebridge-timel/boiler-diagnostics');
-  const [target, flue, modulation] = diagnostics.characteristics;
+  const [target, flue, modulation, heating, alarm] = diagnostics.characteristics;
   assert.equal(diagnostics.displayName, 'Timel Boiler Diagnostics');
   assert.deepEqual(diagnostics.characteristics.map(c => [c.UUID, c.displayName, c.props]), [
     ['homebridge-timel/boiler-diagnostics/BoilerTempCmd', 'Boiler Target Temperature (°C)',
@@ -160,6 +181,10 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
       { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 350, minStep: 0.01, unit: 'celsius' }],
     ['homebridge-timel/boiler-diagnostics/BurnerModulation', 'Burner Modulation (%)',
       { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 1, unit: 'percentage' }],
+    ['homebridge-timel/boiler-diagnostics/BurnerHeating', 'Kocioł grzeje',
+      { format: 'bool', perms: ['pr', 'ev'] }],
+    ['homebridge-timel/boiler-diagnostics/BoilerAlarm', 'Alarm kotła',
+      { format: 'bool', perms: ['pr', 'ev'] }],
   ]);
   assert.equal(co1.UUID, 'homebridge-timel-readonly/abc/CH1RoomTempAct');
   assert.equal(co1.getService(Service.TemperatureSensor).primary, true);
@@ -186,6 +211,8 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(target.get(), 57.32);
   assert.equal(flue.get(), 156.78);
   assert.equal(modulation.get(), 47);
+  assert.equal(heating.get(), true);
+  assert.equal(alarm.get(), false);
   assert.deepEqual([supply.get(), supplyTarget.get(), opening.get()], [36.62, 34.15, 47]);
 
   const expired = performance.now() - 180_001;
@@ -215,7 +242,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(co1.services.length, 2);
   assert.deepEqual(co1Service.characteristics, [supply, supplyTarget, opening]);
   assert.deepEqual(fuel.characteristics, [daily, total]);
-  assert.deepEqual(diagnostics.characteristics, [target, flue, modulation]);
+  assert.deepEqual(diagnostics.characteristics, [target, flue, modulation, heating, alarm]);
   assert.throws(flue.get);
   assert.throws(total.get);
   restarted.readings.accept({ ...frame, Bu24hFuel: '345', CH1MixValueAct: '0' }, performance.now());

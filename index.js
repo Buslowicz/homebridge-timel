@@ -71,15 +71,15 @@ class Platform {
       service = new hap.Service(name, serviceUuid);
       accessory.addService(service);
     }
-    for (const [field, label, minValue, maxValue, { divisor = 100, unit = defaultUnit } = {}] of readings) {
+    for (const [field, label, minValue, maxValue, { divisor = 100, unit = defaultUnit, boolean = false } = {}] of readings) {
       const uuid = hap.uuid.generate(namespace + '/' + field);
       let characteristic = service.characteristics.find(item => item.UUID === uuid);
       if (!characteristic) {
         characteristic = new hap.Characteristic(label, uuid, {
-          format: hap.Formats.FLOAT,
+          format: boolean ? hap.Formats.BOOL : hap.Formats.FLOAT,
           perms: [hap.Perms.PAIRED_READ, hap.Perms.NOTIFY],
-          minValue, maxValue, minStep: 1 / divisor,
-          ...(unit === undefined ? {} : { unit }),
+          ...(boolean ? {} : { minValue, maxValue, minStep: 1 / divisor }),
+          ...(!boolean && unit !== undefined ? { unit } : {}),
         });
         service.addCharacteristic(characteristic);
       }
