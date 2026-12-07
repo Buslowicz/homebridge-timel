@@ -72,7 +72,7 @@ test('a second 401 stops the poll and other errors do not reauthenticate', async
 test('dynamic platform restores stable read-only sensors and removes disabled outdoor accessory', () => {
   let Platform;
   require('./index')({ registerPlatform(plugin, alias, klass) {
-    assert.equal(plugin, 'homebridge-timel-readonly');
+    assert.equal(plugin, '@buslowicz/homebridge-timel');
     assert.equal(alias, require('./config.schema.json').pluginAlias);
     Platform = klass;
   }});
@@ -114,4 +114,3 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(added.length,4);
   assert.deepEqual(removed,[added[1]]);
 });
-

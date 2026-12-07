@@ -85,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="v$VERSION"
-          archive="homebridge-timel-readonly-$VERSION.tgz"
+          archive="buslowicz-homebridge-timel-$VERSION.tgz"
           sha256sum -c SHA256SUMS
           if gh release view "$tag" --json isDraft --jq .isDraft > "$RUNNER_TEMP/draft"; then
             test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
@@ -100,3 +100,64 @@ jobs:
           fi
           gh release upload "$tag" "$archive" SHA256SUMS --clobber
           gh release edit "$tag" --draft=false
+
+  packages:
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          registry-url: https://npm.pkg.github.com
+          scope: '@buslowicz'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: release
+          merge-multiple: true
+      - name: Publish verified archive and install latest from GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          name=@buslowicz/homebridge-timel
+          registry=https://npm.pkg.github.com
+          archive="release/buslowicz-homebridge-timel-$VERSION.tgz"
+          (cd release && sha256sum -c SHA256SUMS)
+          expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+          if existing=$(npm view "$name@$VERSION" dist.integrity --registry "$registry" 2>"$RUNNER_TEMP/npm-view"); then
+            test "$existing" = "$expected"
+          elif grep -q 'E404' "$RUNNER_TEMP/npm-view"; then
+            npm publish "$archive" --registry "$registry" --ignore-scripts --tag latest
+          else
+            echo 'Registry version lookup failed'
+            exit 1
+          fi
+          test "$(npm view "$name@latest" version --registry "$registry")" = "$VERSION"
+          test "$(npm view "$name@latest" dist.integrity --registry "$registry")" = "$expected"
+          cd "$(mktemp -d)"
+          npm init -y >/dev/null
+          npm install --save --ignore-scripts --no-audit --no-fund --cache "$PWD/npm-cache" "$name@latest"
+          node - "$VERSION" <<'JS'
+          const assert = require('node:assert/strict');
+          const name = '@buslowicz/homebridge-timel';
+          const manifest = require(name + '/package.json');
+          const schema = require(name + '/config.schema.json');
+          assert.equal(manifest.version, process.argv[2]);
+          assert.ok(manifest.keywords.includes('homebridge-plugin'));
+          let registered = false;
+          require(name)({ registerPlatform(id, alias, platform) {
+            assert.equal(id, name);
+            assert.equal(alias, schema.pluginAlias);
+            assert.equal(alias, 'TimelReadOnly');
+            assert.equal(typeof platform, 'function');
+            registered = true;
+          } });
+          assert.ok(registered);
+          JS

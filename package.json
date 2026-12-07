@@ -1,7 +1,6 @@
 {
-  "name": "homebridge-timel-readonly",
-  "version": "0.1.0",
-  "private": true,
+  "name": "@buslowicz/homebridge-timel",
+  "version": "0.1.1",
   "description": "Read-only Timel SKZP-02S temperature sensors",
   "main": "index.js",
   "keywords": [
@@ -22,5 +21,12 @@
     "test.js",
     "README.md"
   ],
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Buslowicz/homebridge-timel.git"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  }
 }

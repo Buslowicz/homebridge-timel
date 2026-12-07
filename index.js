@@ -1,7 +1,7 @@
 'use strict';
 
 const { sensors, Readings, TimelClient } = require('./telemetry');
-const plugin = 'homebridge-timel-readonly';
+const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 
 class Platform {
@@ -36,7 +36,7 @@ class Platform {
     const C = hap.Characteristic;
     for (const [field, name, minValue, maxValue] of sensors) {
       if (field === 'WeaTempAct' && this.config.outdoor === false) continue;
-      const uuid = hap.uuid.generate([plugin, this.config.controllerId, field].join('/'));
+      const uuid = hap.uuid.generate(['homebridge-timel-readonly', this.config.controllerId, field].join('/'));
       const existing = this.cached.get(uuid);
       const accessory = existing ?? new Accessory(name, uuid);
       this.cached.delete(uuid);
@@ -87,4 +87,3 @@ class Platform {
 }
 
 module.exports = api => api.registerPlatform(plugin, alias, Platform);
-
