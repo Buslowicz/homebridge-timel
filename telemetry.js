@@ -114,9 +114,13 @@ class Readings {
     if (frame?.FrameType !== 'SkzpData') return;
     for (const [field, , min, max, { divisor = 100, extract, boolean = false } = {}] of readingDefinitions) {
       const raw = extract ? extract(frame) : frame[field];
-      if (typeof raw !== 'string' || !/^-?\d+$/.test(raw)) continue;
-      const value = Number(raw) / divisor;
-      if (value >= min && value <= max) this.values.set(field, { value: boolean ? value === 1 : value, now });
+      const value = typeof raw === 'string' && /^-?\d+$/.test(raw) ? Number(raw) / divisor : NaN;
+      if (value >= min && value <= max) {
+        this.values.set(field, { value: boolean ? value === 1 : value, now });
+      } else if (boolean) {
+        // An authoritative frame with unknown status supersedes a prior state.
+        this.values.delete(field);
+      }
     }
   }
 

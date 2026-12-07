@@ -117,6 +117,10 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   class Characteristic {
     static CurrentTemperature = 'CurrentTemperature';
     static StatusFault = 'StatusFault';
+    static ContactSensorState = class {
+      static CONTACT_DETECTED = 0;
+      static CONTACT_NOT_DETECTED = 1;
+    };
     constructor(displayName, uuid, props) { Object.assign(this, { displayName, UUID: uuid, props }); }
     setProps(props) { this.props = props; }
     onGet(get) { this.get = get; }
@@ -124,6 +128,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   }
   class Service {
     static TemperatureSensor = 'TemperatureSensor';
+    static ContactSensor = 'ContactSensor';
     characteristics = [];
     constructor(displayName, uuid) { Object.assign(this, { displayName, UUID: uuid }); }
     addCharacteristic(characteristic) {
@@ -149,15 +154,29 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
     }
   }
   const api = { on(){}, platformAccessory:Accessory, hap:{uuid:{generate:s=>s},
-    Service, Characteristic, Formats: { FLOAT: 'float', BOOL: 'bool' }, Units: { CELSIUS: 'celsius' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
+    Service, Characteristic, Categories: { SENSOR: 10 }, Formats: { FLOAT: 'float', BOOL: 'bool' }, Units: { CELSIUS: 'celsius' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
     HapStatusError:Error, HAPStatus:{SERVICE_COMMUNICATION_FAILURE:-70402}},
     registerPlatformAccessories(p,a,items){added.push(...items);},
     unregisterPlatformAccessories(p,a,items){removed.push(...items);} };
   const first = new Platform({}, {controllerId:'abc'}, api);
   first.configureSensors();
   first.refresh();
-  assert.deepEqual(added.map(a=>a.displayName), ['Boiler','Outdoor','CWU','CO1']);
-  const [boiler, outdoor, hotWater, co1] = added;
+  assert.deepEqual(added.map(a=>a.displayName), ['Boiler','Outdoor','CWU','CO1','Kocioł grzeje','Alarm kotła']);
+  const [boiler, outdoor, hotWater, co1, heatingAccessory, alarmAccessory] = added;
+  const contactAccess = (accessory, key) => {
+    assert.equal(accessory.UUID, 'homebridge-timel-contact/abc/' + key);
+    const service = accessory.getService(Service.ContactSensor);
+    assert.equal(service.primary, true);
+    return { state: service.getCharacteristic(Characteristic.ContactSensorState),
+      fault: service.getCharacteristic(Characteristic.StatusFault) };
+  };
+  const heatingContact = contactAccess(heatingAccessory, 'BurnerHeating');
+  const alarmContact = contactAccess(alarmAccessory, 'BoilerAlarm');
+  for (const contact of [heatingContact, alarmContact]) {
+    assert.throws(contact.state.get);
+    assert.equal(contact.state.getDefaultValue(), null);
+    assert.equal(contact.fault.get(), 1);
+  }
   assert.equal(boiler.UUID, 'homebridge-timel-readonly/abc/BoilerTempAct');
   assert.equal(boiler.getService(Service.TemperatureSensor).primary, true);
   assert.ok([outdoor, hotWater].every(accessory => accessory.services.length === 1));
@@ -199,7 +218,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
     ['homebridge-timel/co1-diagnostics/CH1MixValueAct', 'CO1 Mixing Valve Opening (%)',
       { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 1, unit: 'percentage' }],
   ]);
-  const temperatureChannels = first.channels.filter(c => c.fault);
+  const temperatureChannels = first.channels.filter(c => c.fault && !c.clearWhenUnavailable);
   for (const ch of first.channels) assert.throws(ch.characteristic.get);
   assert.deepEqual(temperatureChannels.map(c => c.fault.value), [1, 1, 1, 1]);
   first.readings.accept(frame, performance.now());
@@ -214,6 +233,23 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(heating.get(), true);
   assert.equal(alarm.get(), false);
   assert.deepEqual([supply.get(), supplyTarget.get(), opening.get()], [36.62, 34.15, 47]);
+  assert.equal(heatingContact.state.get(), 1);
+  assert.equal(alarmContact.state.get(), 0);
+  first.readings.accept({ FrameType: 'SkzpData', DevStatus: 'STO00000000000',
+    Alarms: '00000000000A000000' }, performance.now());
+  assert.equal(heatingContact.state.get(), 0);
+  assert.equal(alarmContact.state.get(), 1);
+  first.readings.accept({ ...frame, FrameType: 'DataSent' }, performance.now());
+  assert.equal(heatingContact.state.get(), 0);
+  assert.equal(alarmContact.state.get(), 1);
+  first.readings.accept({ FrameType: 'SkzpData', DevStatus: 'CZU00000000000' }, performance.now());
+  first.refresh();
+  for (const contact of [heatingContact, alarmContact]) {
+    assert.throws(contact.state.get);
+    assert.equal(contact.fault.get(), 1);
+  }
+  first.readings.accept(frame, performance.now() - 180_001);
+  for (const contact of [heatingContact, alarmContact]) assert.throws(contact.state.get);
 
   const expired = performance.now() - 180_001;
   first.readings.accept(frame, expired);
@@ -236,8 +272,12 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   const restarted = new Platform({}, {controllerId:'abc', outdoor:false}, api);
   added.forEach(a=>restarted.configureAccessory(a));
   restarted.configureSensors();
-  assert.equal(added.length,4);
+  assert.equal(added.length,6);
   assert.deepEqual(removed,[added[1]]);
+  assert.equal(heatingAccessory.services.length, 1);
+  assert.equal(alarmAccessory.services.length, 1);
+  assert.throws(heatingContact.state.get);
+  assert.throws(alarmContact.state.get);
   assert.equal(boiler.services.length, 3);
   assert.equal(co1.services.length, 2);
   assert.deepEqual(co1Service.characteristics, [supply, supplyTarget, opening]);

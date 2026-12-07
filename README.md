@@ -109,3 +109,12 @@ marker L has no panel-recognized alarm. Missing, malformed or unknown codes
 make the alarm reading unavailable. The decoding follows the
 [public Timel panel](https://e.timel.pl/). Use the controller itself for
 safety alerts.
+
+### Contact sensors in Apple Home
+
+Open **Home → Security** in Apple Home to find **Kocioł grzeje** and
+**Alarm kotła** as separate contact sensors. Open means the confirmed burner
+mode is active or a panel-recognized alarm is present, respectively. Closed
+means the corresponding field confirms a stop or no recognized alarm.
+If a reading is missing, unknown, or stale, the bridge reports it as
+unavailable. The controller itself remains the source for safety alerts.

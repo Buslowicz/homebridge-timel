@@ -3,6 +3,10 @@
 const { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, Readings, TimelClient, CredentialsError } = require('./telemetry');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
+const contacts = [
+  ['BurnerHeating', 'Kocioł grzeje'],
+  ['BoilerAlarm', 'Alarm kotła'],
+];
 
 class Platform {
   cached = new Map();
@@ -58,8 +62,33 @@ class Platform {
       }
       if (!existing) this.api.registerPlatformAccessories(plugin, alias, [accessory]);
     }
+    this.configureContacts();
     if (this.cached.size) this.api.unregisterPlatformAccessories(plugin, alias, [...this.cached.values()]);
     this.cached.clear();
+  }
+
+  configureContacts() {
+    const { hap, platformAccessory: Accessory } = this.api;
+    const { ContactSensorState, StatusFault } = hap.Characteristic;
+    for (const [field, name] of contacts) {
+      const uuid = hap.uuid.generate(['homebridge-timel-contact', this.config.controllerId, field].join('/'));
+      const cached = this.cached.get(uuid);
+      const accessory = cached ?? new Accessory(name, uuid, hap.Categories.SENSOR);
+      this.cached.delete(uuid);
+      const service = accessory.getService(hap.Service.ContactSensor)
+        ?? accessory.addService(hap.Service.ContactSensor, name);
+      service.setPrimaryService(true);
+      const state = service.getCharacteristic(ContactSensorState);
+      // HAP-NodeJS otherwise substitutes a closed contact when /accessories
+      // encounters a failed read. Use a null snapshot value and StatusFault.
+      state.getDefaultValue = () => null;
+      state.value = null;
+      this.bindReading(field, state, service.getCharacteristic(StatusFault), {
+        map: active => active ? ContactSensorState.CONTACT_NOT_DETECTED : ContactSensorState.CONTACT_DETECTED,
+        clearWhenUnavailable: true,
+      });
+      if (!cached) this.api.registerPlatformAccessories(plugin, alias, [accessory]);
+    }
   }
 
   configureReadOnlyService(accessory, key, name, readings, defaultUnit) {
@@ -87,8 +116,11 @@ class Platform {
     }
   }
 
-  bindReading(field, characteristic, fault) {
-    const getValue = () => this.readings.get(field, performance.now());
+  bindReading(field, characteristic, fault, { map = value => value, clearWhenUnavailable = false } = {}) {
+    const getValue = () => {
+      const value = this.readings.get(field, performance.now());
+      return value === undefined ? undefined : map(value);
+    };
     const { HapStatusError, HAPStatus } = this.api.hap;
     characteristic.onGet(() => {
       const value = getValue();
@@ -96,7 +128,7 @@ class Platform {
       return value;
     });
     fault?.onGet(() => Number(getValue() === undefined));
-    this.channels.push({ characteristic, fault, getValue, previous: null });
+    this.channels.push({ characteristic, fault, getValue, clearWhenUnavailable, previous: null });
   }
 
   refresh() {
@@ -104,6 +136,7 @@ class Platform {
       const value = channel.getValue();
       if (value === channel.previous) continue;
       channel.previous = value;
+      if (value === undefined && channel.clearWhenUnavailable) channel.characteristic.value = null;
       channel.fault?.updateValue(Number(value === undefined));
       const { HapStatusError, HAPStatus } = this.api.hap;
       channel.characteristic.updateValue(value ?? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE));
