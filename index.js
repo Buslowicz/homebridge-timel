@@ -1,6 +1,6 @@
 'use strict';
 
-const { sensors, fuelReadings, boilerDiagnostics, Readings, TimelClient, CredentialsError } = require('./telemetry');
+const { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, Readings, TimelClient, CredentialsError } = require('./telemetry');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 
@@ -51,6 +51,10 @@ class Platform {
         this.configureReadOnlyService(accessory, 'fuel-usage', 'Timel Fuel Usage', fuelReadings);
         this.configureReadOnlyService(accessory, 'boiler-diagnostics', 'Timel Boiler Diagnostics',
           boilerDiagnostics, hap.Units.CELSIUS);
+      } else if (field === 'CH1RoomTempAct') {
+        service.setPrimaryService(true);
+        this.configureReadOnlyService(accessory, 'co1-diagnostics', 'Timel CO1 Diagnostics',
+          co1Diagnostics, hap.Units.CELSIUS);
       }
       if (!existing) this.api.registerPlatformAccessories(plugin, alias, [accessory]);
     }
@@ -58,7 +62,7 @@ class Platform {
     this.cached.clear();
   }
 
-  configureReadOnlyService(accessory, key, name, readings, unit) {
+  configureReadOnlyService(accessory, key, name, readings, defaultUnit) {
     const { hap } = this.api;
     const namespace = 'homebridge-timel/' + key;
     const serviceUuid = hap.uuid.generate(namespace);
@@ -67,14 +71,14 @@ class Platform {
       service = new hap.Service(name, serviceUuid);
       accessory.addService(service);
     }
-    for (const [field, label, minValue, maxValue] of readings) {
+    for (const [field, label, minValue, maxValue, { divisor = 100, unit = defaultUnit } = {}] of readings) {
       const uuid = hap.uuid.generate(namespace + '/' + field);
       let characteristic = service.characteristics.find(item => item.UUID === uuid);
       if (!characteristic) {
         characteristic = new hap.Characteristic(label, uuid, {
           format: hap.Formats.FLOAT,
           perms: [hap.Perms.PAIRED_READ, hap.Perms.NOTIFY],
-          minValue, maxValue, minStep: 0.01,
+          minValue, maxValue, minStep: 1 / divisor,
           ...(unit === undefined ? {} : { unit }),
         });
         service.addCharacteristic(characteristic);

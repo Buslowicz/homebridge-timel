@@ -87,5 +87,14 @@ may be presented differently by HomeKit apps and versions.
 
 Under **Accessories → Boiler → Timel Boiler Diagnostics**, the read-only
 **Boiler Target Temperature (°C)** and **Flue Gas Temperature (°C)** report the
-controller setpoint and flue probe reading. Each value becomes unavailable after
+controller setpoint and flue probe reading. **Burner Modulation (%)** reports the
+percentage from the controller status. Each value becomes unavailable after
 three minutes without a valid update for that field.
+
+## CO1 diagnostics in Controller for HomeKit
+
+Open **Accessories → CO1 → Timel CO1 Diagnostics** for the read-only
+**CO1 Supply Temperature (°C)** after the mixing valve, **CO1 Supply Target
+Temperature (°C)**, and **CO1 Mixing Valve Opening (%)**. The existing CO1
+room temperature remains the primary service. Each reading becomes unavailable
+after three minutes without a valid update for that field.

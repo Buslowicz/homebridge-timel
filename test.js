@@ -2,9 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Readings, TimelClient, sensors, fuelReadings, boilerDiagnostics } = require('./telemetry');
+const { Readings, TimelClient, sensors, fuelReadings, boilerDiagnostics, co1Diagnostics } = require('./telemetry');
 const frame = { FrameType: 'SkzpData', BoilerTempAct: '6125', WeaTempAct: '-725',
-  DHWTempAct: '4850', CH1RoomTempAct: '2000', Bu24hFuel: '0', BuTotalFuel: '123456', BoilerTempCmd: '5732', ExhaustTempAct: '15678', DevStatus: 99, Alarms: 42 };
+  DHWTempAct: '4850', CH1RoomTempAct: '2000', Bu24hFuel: '0', BuTotalFuel: '123456', BoilerTempCmd: '5732', ExhaustTempAct: '15678', CH1MixTempAct: '3662', CH1MixTempCmd: '3415',
+  CH1MixValueAct: '47', DevStatus: 'MOD04703110100', Alarms: 42 };
 
 test('field decoding, ignored frames and independent expiry', () => {
   const r = new Readings();
@@ -19,14 +20,29 @@ test('field decoding, ignored frames and independent expiry', () => {
 });
 
 test('each reading enforces inclusive limits and integer string encoding', () => {
-  for (const [key, , min, max] of [...sensors, ...fuelReadings, ...boilerDiagnostics]) {
-    for (const [raw, expected] of [[String(min*100),min],[String(max*100),max],
-      [String(min*100-1),undefined],[String(max*100+1),undefined],
+  for (const [key, , min, max, { divisor = 100 } = {}] of [...sensors, ...fuelReadings, ...boilerDiagnostics, ...co1Diagnostics]) {
+    if (key === 'BurnerModulation') continue;
+    for (const [raw, expected] of [[String(min*divisor),min],[String(max*divisor),max],
+      [String(min*divisor-1),undefined],[String(max*divisor+1),undefined],
       [false,undefined],[2000,undefined],['2e3',undefined],['20.01',undefined]]) {
       const r = new Readings();
       r.accept({ FrameType: 'SkzpData', [key]: raw }, 0);
       assert.equal(r.get(key, 1), expected);
     }
+  }
+});
+
+test('burner modulation requires a complete recognized status in a full frame', () => {
+  for (const [status, expected] of [
+    ['MOD04703110100', 47], ['OFF00000000000', 0], ['PRA10005011000', 100],
+    ['MOD10103110100', undefined], ['MOD04X03110100', undefined], ['MOD047', undefined],
+    ['NEW04703110100', undefined], ['MOD04703110120', undefined], [undefined, undefined],
+  ]) {
+    const readings = new Readings();
+    readings.accept({ FrameType: 'DataSent', DevStatus: frame.DevStatus }, 0);
+    readings.accept({ FrameType: 'SkzpData', DevStatus: status, BurnerModulation: '50' }, 0);
+    assert.equal(readings.get('BurnerModulation', 1), expected);
+    assert.equal(readings.get('BurnerModulation', 180_000), undefined);
   }
 });
 
@@ -120,10 +136,10 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   first.configureSensors();
   first.refresh();
   assert.deepEqual(added.map(a=>a.displayName), ['Boiler','Outdoor','CWU','CO1']);
-  const [boiler, ...otherAccessories] = added;
+  const [boiler, outdoor, hotWater, co1] = added;
   assert.equal(boiler.UUID, 'homebridge-timel-readonly/abc/BoilerTempAct');
   assert.equal(boiler.getService(Service.TemperatureSensor).primary, true);
-  assert.ok(otherAccessories.every(accessory => accessory.services.length === 1));
+  assert.ok([outdoor, hotWater].every(accessory => accessory.services.length === 1));
   const fuel = boiler.getService('homebridge-timel/fuel-usage');
   const [daily, total] = fuel.characteristics;
   assert.equal(fuel.displayName, 'Timel Fuel Usage');
@@ -135,13 +151,28 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
     JSON.stringify(c.props.perms) === JSON.stringify(['pr', 'ev'])));
 
   const diagnostics = boiler.getService('homebridge-timel/boiler-diagnostics');
-  const [target, flue] = diagnostics.characteristics;
+  const [target, flue, modulation] = diagnostics.characteristics;
   assert.equal(diagnostics.displayName, 'Timel Boiler Diagnostics');
   assert.deepEqual(diagnostics.characteristics.map(c => [c.UUID, c.displayName, c.props]), [
     ['homebridge-timel/boiler-diagnostics/BoilerTempCmd', 'Boiler Target Temperature (°C)',
       { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 0.01, unit: 'celsius' }],
     ['homebridge-timel/boiler-diagnostics/ExhaustTempAct', 'Flue Gas Temperature (°C)',
       { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 350, minStep: 0.01, unit: 'celsius' }],
+    ['homebridge-timel/boiler-diagnostics/BurnerModulation', 'Burner Modulation (%)',
+      { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 1, unit: 'percentage' }],
+  ]);
+  assert.equal(co1.UUID, 'homebridge-timel-readonly/abc/CH1RoomTempAct');
+  assert.equal(co1.getService(Service.TemperatureSensor).primary, true);
+  const co1Service = co1.getService('homebridge-timel/co1-diagnostics');
+  const [supply, supplyTarget, opening] = co1Service.characteristics;
+  assert.equal(co1Service.displayName, 'Timel CO1 Diagnostics');
+  assert.deepEqual(co1Service.characteristics.map(c => [c.UUID, c.displayName, c.props]), [
+    ['homebridge-timel/co1-diagnostics/CH1MixTempAct', 'CO1 Supply Temperature (°C)',
+      { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 0.01, unit: 'celsius' }],
+    ['homebridge-timel/co1-diagnostics/CH1MixTempCmd', 'CO1 Supply Target Temperature (°C)',
+      { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 0.01, unit: 'celsius' }],
+    ['homebridge-timel/co1-diagnostics/CH1MixValueAct', 'CO1 Mixing Valve Opening (%)',
+      { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 1, unit: 'percentage' }],
   ]);
   const temperatureChannels = first.channels.filter(c => c.fault);
   for (const ch of first.channels) assert.throws(ch.characteristic.get);
@@ -154,13 +185,15 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(total.get(), 1234.56);
   assert.equal(target.get(), 57.32);
   assert.equal(flue.get(), 156.78);
+  assert.equal(modulation.get(), 47);
+  assert.deepEqual([supply.get(), supplyTarget.get(), opening.get()], [36.62, 34.15, 47]);
 
   const expired = performance.now() - 180_001;
   first.readings.accept(frame, expired);
   for (const type of ['DataToSend', 'DataSent', 'Unknown']) {
     first.readings.accept({ ...frame, FrameType: type, Bu24hFuel: '900', ExhaustTempAct: '19800' }, performance.now());
   }
-  first.readings.accept({ FrameType: 'SkzpData', BuTotalFuel: '123500', Bu24hFuel: '', BoilerTempCmd: '5825', ExhaustTempAct: 'invalid' }, performance.now());
+  first.readings.accept({ FrameType: 'SkzpData', BuTotalFuel: '123500', Bu24hFuel: '', BoilerTempCmd: '5825', ExhaustTempAct: 'invalid', CH1MixTempAct: '30000', CH1MixValueAct: '101' }, performance.now());
   first.refresh();
   assert.throws(daily.get);
   assert.ok(daily.value instanceof Error);
@@ -168,6 +201,10 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(target.get(), 58.25);
   assert.throws(flue.get);
   assert.ok(flue.value instanceof Error);
+  for (const c of [supply, supplyTarget, opening]) {
+    assert.throws(c.get);
+    assert.ok(c.value instanceof Error);
+  }
 
   const restarted = new Platform({}, {controllerId:'abc', outdoor:false}, api);
   added.forEach(a=>restarted.configureAccessory(a));
@@ -175,12 +212,15 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(added.length,4);
   assert.deepEqual(removed,[added[1]]);
   assert.equal(boiler.services.length, 3);
+  assert.equal(co1.services.length, 2);
+  assert.deepEqual(co1Service.characteristics, [supply, supplyTarget, opening]);
   assert.deepEqual(fuel.characteristics, [daily, total]);
-  assert.deepEqual(diagnostics.characteristics, [target, flue]);
+  assert.deepEqual(diagnostics.characteristics, [target, flue, modulation]);
   assert.throws(flue.get);
   assert.throws(total.get);
-  restarted.readings.accept({ ...frame, Bu24hFuel: '345' }, performance.now());
+  restarted.readings.accept({ ...frame, Bu24hFuel: '345', CH1MixValueAct: '0' }, performance.now());
   assert.equal(daily.get(), 3.45);
+  assert.equal(opening.get(), 0);
 });
 
 test('credential file overrides environment and sends secrets only to HTTPS login', async t => {

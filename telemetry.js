@@ -64,22 +64,37 @@ const fuelReadings = [
   ['Bu24hFuel', 'Fuel Used Last 24 Hours (kg)', 0, 10_000],
   ['BuTotalFuel', 'Total Fuel Used (kg)', 0, 100_000_000],
 ];
+function modulation(frame) {
+  // Timel's panel reads positions 4–6 as the modulation percentage.
+  // Accept complete SKZP-02 status records and known modes only.
+  const status = frame.DevStatus;
+  if (typeof status !== 'string') return;
+  return /^(?:MOD|PRA|STO|CZU|ROZ|WYG|OFF|KON|PAU|STA|DOP)([0-9]{3})[0-9]{3}[01]{5}$/.exec(status)?.[1];
+}
+
 // The flue probe is a Timel PT-1000 rated up to 350 °C.
 const boilerDiagnostics = [
   ['BoilerTempCmd', 'Boiler Target Temperature (°C)', 0, 100],
   ['ExhaustTempAct', 'Flue Gas Temperature (°C)', 0, 350],
+  ['BurnerModulation', 'Burner Modulation (%)', 0, 100,
+    { divisor: 1, unit: 'percentage', extract: modulation }],
 ];
-const readingDefinitions = [...sensors, ...fuelReadings, ...boilerDiagnostics];
+const co1Diagnostics = [
+  ['CH1MixTempAct', 'CO1 Supply Temperature (°C)', 0, 100],
+  ['CH1MixTempCmd', 'CO1 Supply Target Temperature (°C)', 0, 100],
+  ['CH1MixValueAct', 'CO1 Mixing Valve Opening (%)', 0, 100, { divisor: 1, unit: 'percentage' }],
+];
+const readingDefinitions = [...sensors, ...fuelReadings, ...boilerDiagnostics, ...co1Diagnostics];
 
 class Readings {
   values = new Map();
 
   accept(frame, now) {
     if (frame?.FrameType !== 'SkzpData') return;
-    for (const [field, , min, max] of readingDefinitions) {
-      const raw = frame[field];
+    for (const [field, , min, max, { divisor = 100, extract } = {}] of readingDefinitions) {
+      const raw = extract ? extract(frame) : frame[field];
       if (typeof raw !== 'string' || !/^-?\d+$/.test(raw)) continue;
-      const value = Number(raw) / 100;
+      const value = Number(raw) / divisor;
       if (value >= min && value <= max) this.values.set(field, { value, now });
     }
   }
@@ -138,4 +153,4 @@ class TimelClient {
   }
 }
 
-module.exports = { sensors, fuelReadings, boilerDiagnostics, Readings, TimelClient, CredentialsError };
+module.exports = { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, Readings, TimelClient, CredentialsError };
