@@ -1,6 +1,6 @@
 'use strict';
 
-const { sensors, fuelReadings, Readings, TimelClient, CredentialsError } = require('./telemetry');
+const { sensors, fuelReadings, boilerDiagnostics, Readings, TimelClient, CredentialsError } = require('./telemetry');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 
@@ -48,7 +48,9 @@ class Platform {
       this.bindReading(field, temp, fault);
       if (field === 'BoilerTempAct') {
         service.setPrimaryService(true);
-        this.configureFuel(accessory);
+        this.configureReadOnlyService(accessory, 'fuel-usage', 'Timel Fuel Usage', fuelReadings);
+        this.configureReadOnlyService(accessory, 'boiler-diagnostics', 'Timel Boiler Diagnostics',
+          boilerDiagnostics, hap.Units.CELSIUS);
       }
       if (!existing) this.api.registerPlatformAccessories(plugin, alias, [accessory]);
     }
@@ -56,22 +58,24 @@ class Platform {
     this.cached.clear();
   }
 
-  configureFuel(accessory) {
+  configureReadOnlyService(accessory, key, name, readings, unit) {
     const { hap } = this.api;
-    const serviceUuid = hap.uuid.generate('homebridge-timel/fuel-usage');
+    const namespace = 'homebridge-timel/' + key;
+    const serviceUuid = hap.uuid.generate(namespace);
     let service = accessory.services.find(item => item.UUID === serviceUuid);
     if (!service) {
-      service = new hap.Service('Timel Fuel Usage', serviceUuid);
+      service = new hap.Service(name, serviceUuid);
       accessory.addService(service);
     }
-    for (const [field, label, minValue, maxValue] of fuelReadings) {
-      const uuid = hap.uuid.generate('homebridge-timel/fuel-usage/' + field);
+    for (const [field, label, minValue, maxValue] of readings) {
+      const uuid = hap.uuid.generate(namespace + '/' + field);
       let characteristic = service.characteristics.find(item => item.UUID === uuid);
       if (!characteristic) {
         characteristic = new hap.Characteristic(label, uuid, {
           format: hap.Formats.FLOAT,
           perms: [hap.Perms.PAIRED_READ, hap.Perms.NOTIFY],
           minValue, maxValue, minStep: 0.01,
+          ...(unit === undefined ? {} : { unit }),
         });
         service.addCharacteristic(characteristic);
       }

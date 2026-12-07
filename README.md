@@ -82,3 +82,10 @@ The fuel service is added to the existing Boiler accessory. Restart Homebridge
 after upgrading so it publishes the added service. The Boiler accessory retains
 its identity and its primary temperature service. Custom service and field names
 may be presented differently by HomeKit apps and versions.
+
+## Boiler diagnostics in Controller for HomeKit
+
+Under **Accessories → Boiler → Timel Boiler Diagnostics**, the read-only
+**Boiler Target Temperature (°C)** and **Flue Gas Temperature (°C)** report the
+controller setpoint and flue probe reading. Each value becomes unavailable after
+three minutes without a valid update for that field.

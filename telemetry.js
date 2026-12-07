@@ -64,7 +64,12 @@ const fuelReadings = [
   ['Bu24hFuel', 'Fuel Used Last 24 Hours (kg)', 0, 10_000],
   ['BuTotalFuel', 'Total Fuel Used (kg)', 0, 100_000_000],
 ];
-const readingDefinitions = [...sensors, ...fuelReadings];
+// The flue probe is a Timel PT-1000 rated up to 350 °C.
+const boilerDiagnostics = [
+  ['BoilerTempCmd', 'Boiler Target Temperature (°C)', 0, 100],
+  ['ExhaustTempAct', 'Flue Gas Temperature (°C)', 0, 350],
+];
+const readingDefinitions = [...sensors, ...fuelReadings, ...boilerDiagnostics];
 
 class Readings {
   values = new Map();
@@ -133,4 +138,4 @@ class TimelClient {
   }
 }
 
-module.exports = { sensors, fuelReadings, Readings, TimelClient, CredentialsError };
+module.exports = { sensors, fuelReadings, boilerDiagnostics, Readings, TimelClient, CredentialsError };

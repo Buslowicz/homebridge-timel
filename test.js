@@ -2,9 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Readings, TimelClient, sensors, fuelReadings } = require('./telemetry');
+const { Readings, TimelClient, sensors, fuelReadings, boilerDiagnostics } = require('./telemetry');
 const frame = { FrameType: 'SkzpData', BoilerTempAct: '6125', WeaTempAct: '-725',
-  DHWTempAct: '4850', CH1RoomTempAct: '2000', Bu24hFuel: '0', BuTotalFuel: '123456', DevStatus: 99, Alarms: 42 };
+  DHWTempAct: '4850', CH1RoomTempAct: '2000', Bu24hFuel: '0', BuTotalFuel: '123456', BoilerTempCmd: '5732', ExhaustTempAct: '15678', DevStatus: 99, Alarms: 42 };
 
 test('field decoding, ignored frames and independent expiry', () => {
   const r = new Readings();
@@ -19,7 +19,7 @@ test('field decoding, ignored frames and independent expiry', () => {
 });
 
 test('each reading enforces inclusive limits and integer string encoding', () => {
-  for (const [key, , min, max] of [...sensors, ...fuelReadings]) {
+  for (const [key, , min, max] of [...sensors, ...fuelReadings, ...boilerDiagnostics]) {
     for (const [raw, expected] of [[String(min*100),min],[String(max*100),max],
       [String(min*100-1),undefined],[String(max*100+1),undefined],
       [false,undefined],[2000,undefined],['2e3',undefined],['20.01',undefined]]) {
@@ -112,7 +112,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
     }
   }
   const api = { on(){}, platformAccessory:Accessory, hap:{uuid:{generate:s=>s},
-    Service, Characteristic, Formats: { FLOAT: 'float' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
+    Service, Characteristic, Formats: { FLOAT: 'float' }, Units: { CELSIUS: 'celsius' }, Perms: { PAIRED_READ: 'pr', NOTIFY: 'ev' },
     HapStatusError:Error, HAPStatus:{SERVICE_COMMUNICATION_FAILURE:-70402}},
     registerPlatformAccessories(p,a,items){added.push(...items);},
     unregisterPlatformAccessories(p,a,items){removed.push(...items);} };
@@ -134,6 +134,15 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.ok(fuel.characteristics.every(c => c.props.format === 'float' &&
     JSON.stringify(c.props.perms) === JSON.stringify(['pr', 'ev'])));
 
+  const diagnostics = boiler.getService('homebridge-timel/boiler-diagnostics');
+  const [target, flue] = diagnostics.characteristics;
+  assert.equal(diagnostics.displayName, 'Timel Boiler Diagnostics');
+  assert.deepEqual(diagnostics.characteristics.map(c => [c.UUID, c.displayName, c.props]), [
+    ['homebridge-timel/boiler-diagnostics/BoilerTempCmd', 'Boiler Target Temperature (°C)',
+      { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 0.01, unit: 'celsius' }],
+    ['homebridge-timel/boiler-diagnostics/ExhaustTempAct', 'Flue Gas Temperature (°C)',
+      { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 350, minStep: 0.01, unit: 'celsius' }],
+  ]);
   const temperatureChannels = first.channels.filter(c => c.fault);
   for (const ch of first.channels) assert.throws(ch.characteristic.get);
   assert.deepEqual(temperatureChannels.map(c => c.fault.value), [1, 1, 1, 1]);
@@ -143,25 +152,32 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.deepEqual(temperatureChannels.map(c => c.fault.value), [0, 0, 0, 0]);
   assert.equal(daily.get(), 0);
   assert.equal(total.get(), 1234.56);
+  assert.equal(target.get(), 57.32);
+  assert.equal(flue.get(), 156.78);
 
   const expired = performance.now() - 180_001;
   first.readings.accept(frame, expired);
   for (const type of ['DataToSend', 'DataSent', 'Unknown']) {
-    first.readings.accept({ ...frame, FrameType: type, Bu24hFuel: '900' }, performance.now());
+    first.readings.accept({ ...frame, FrameType: type, Bu24hFuel: '900', ExhaustTempAct: '19800' }, performance.now());
   }
-  first.readings.accept({ FrameType: 'SkzpData', BuTotalFuel: '123500', Bu24hFuel: '' }, performance.now());
+  first.readings.accept({ FrameType: 'SkzpData', BuTotalFuel: '123500', Bu24hFuel: '', BoilerTempCmd: '5825', ExhaustTempAct: 'invalid' }, performance.now());
   first.refresh();
   assert.throws(daily.get);
   assert.ok(daily.value instanceof Error);
   assert.equal(total.get(), 1235);
+  assert.equal(target.get(), 58.25);
+  assert.throws(flue.get);
+  assert.ok(flue.value instanceof Error);
 
   const restarted = new Platform({}, {controllerId:'abc', outdoor:false}, api);
   added.forEach(a=>restarted.configureAccessory(a));
   restarted.configureSensors();
   assert.equal(added.length,4);
   assert.deepEqual(removed,[added[1]]);
-  assert.equal(boiler.services.length, 2);
+  assert.equal(boiler.services.length, 3);
   assert.deepEqual(fuel.characteristics, [daily, total]);
+  assert.deepEqual(diagnostics.characteristics, [target, flue]);
+  assert.throws(flue.get);
   assert.throws(total.get);
   restarted.readings.accept({ ...frame, Bu24hFuel: '345' }, performance.now());
   assert.equal(daily.get(), 3.45);
