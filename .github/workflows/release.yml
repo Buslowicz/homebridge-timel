@@ -1,0 +1,102 @@
+name: Build and release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: release-main
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - id: plan
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, json
+          def tags(*args):
+              return subprocess.check_output(['git','tag',*args],text=True).splitlines()
+          def versions(names):
+              return [tuple(map(int,n[1:].split('.'))) for n in names if re.fullmatch(r'v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}',n)]
+          base = tuple(map(int,json.load(open('package.json'))['version'].split('.')))
+          current = versions(tags('--points-at','HEAD'))
+          prior = versions(tags())
+          if current:
+              selected = max(current)
+          elif prior:
+              major,minor,patch = max(prior)
+              selected = max(base,(major,minor,patch+1))
+          else:
+              selected = base
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              print('version=' + '.'.join(map(str,selected)),file=out)
+          PY
+      - env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          npm version --allow-same-version --no-git-tag-version "$VERSION"
+          npm test
+          node --check index.js
+          node --check telemetry.js
+          bash .github/scripts/pack-runtime.sh
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-package
+          path: release/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: release
+          merge-multiple: true
+      - working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          archive="homebridge-timel-readonly-$VERSION.tgz"
+          sha256sum -c SHA256SUMS
+          if gh release view "$tag" --json isDraft --jq .isDraft > "$RUNNER_TEMP/draft"; then
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+            if grep -qx false "$RUNNER_TEMP/draft"; then
+              gh release download "$tag" -p "$archive" -p SHA256SUMS -D "$RUNNER_TEMP/existing"
+              cmp "$archive" "$RUNNER_TEMP/existing/$archive"
+              cmp SHA256SUMS "$RUNNER_TEMP/existing/SHA256SUMS"
+              exit 0
+            fi
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --title "$tag" --notes "Install the attached Homebridge Timel archive. Verify it with SHA256SUMS."
+          fi
+          gh release upload "$tag" "$archive" SHA256SUMS --clobber
+          gh release edit "$tag" --draft=false

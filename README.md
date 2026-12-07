@@ -1,4 +1,4 @@
-# Timel temperature sensors · private v0.1.0
+# Homebridge Timel
 
 Dynamic Homebridge 2.x platform for a Timel SKZP-02S V2.10. Each sensor is a separate TemperatureSensor accessory. IDs derive from controller ID and field. Turning outdoor off removes only that accessory.
 
@@ -15,8 +15,8 @@ The only requests are POST /api/auth/login (JSON email/password) and GET /api/co
 
 ## Later local installation
 
-1. Confirm the actual Homebridge service host (Mac mini or Pi), its service account, Node version and plugin installation prefix. Use Homebridge 2.x and Node 22.12+, 24.x or 26.x within the supported major lines. See [Homebridge v2 guidance](https://github.com/homebridge/homebridge/wiki/Updating-To-Homebridge-v2.0) and the [dynamic platform template](https://github.com/homebridge/homebridge-plugin-template).
-2. Transfer the private tarball to that host. From the Homebridge service environment, run `npm install --global --offline --ignore-scripts /absolute/path/homebridge-timel-readonly-0.1.0.tgz` using the service's npm prefix. Confirm the UI lists the plugin after a restart.
+1. On the Raspberry Pi, confirm the Homebridge service account, Node version and plugin installation prefix. Use Homebridge 2.x and Node 22.12+, 24.x or 26.x within the supported major lines. See [Homebridge v2 guidance](https://github.com/homebridge/homebridge/wiki/Updating-To-Homebridge-v2.0) and the [dynamic platform template](https://github.com/homebridge/homebridge-plugin-template).
+2. Download the versioned .tgz and SHA256SUMS from [GitHub Releases](https://github.com/Buslowicz/homebridge-timel/releases) to that host. In the download directory, run `sha256sum -c SHA256SUMS`. The release archive is available without a GitHub login. From the Homebridge service environment, run `npm install --global --offline --ignore-scripts /absolute/path/homebridge-timel-readonly-0.1.0.tgz` using the service's npm prefix. Confirm the UI lists the plugin after a restart.
 3. Set TIMEL_EMAIL and TIMEL_PASSWORD privately in the **service** environment. For a Pi managed by systemd use an owner-only EnvironmentFile referenced in its unit override. For a Mac managed by launchd use the service launch configuration with restricted permissions. Apply the service manager's reload/restart procedure. An interactive shell export generally does not reach a background service. Restrict credential files to the service owner or administrator (0600), protect backups, and keep secrets out of config.json, shell command history, chat and source control.
 4. Add this object to the Homebridge config platforms array, replacing the example ID locally. Set outdoor to false if Aqara already supplies the outdoor temperature.
 
@@ -25,6 +25,10 @@ The only requests are POST /api/auth/login (JSON email/password) and GET /api/co
 ```
 
 5. Enable the plugin's child bridge in Homebridge UI, save, restart, then pair the child bridge using its QR code. See [child bridges](https://github.com/homebridge/homebridge/wiki/Child-Bridges). Verify temperatures against the Timel panel, including units and outdoor sign, check accessory identity after restart and confirm stale behaviour during a telemetry interruption. If the sensor remains unavailable, first check the service environment, ID and JSON envelope locally. Keep credentials and raw panel responses private.
+
+## Release automation
+
+Pushes to main and manual runs on main test and pack the runtime, smoke-test an offline installation, then publish the archive and SHA256SUMS to a versioned GitHub Release. The first version uses the manifest baseline. Subsequent commits advance the patch version. Installing the archive requires no package registry credentials. Configure the platform using the JSON example above.
 
 ## Offline development
 
