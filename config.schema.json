@@ -17,6 +17,18 @@
         "type": "boolean",
         "default": true
       },
+      "co1Control": {
+        "title": "CO1 thermostat preview (read-only)",
+        "type": "boolean",
+        "default": false,
+        "description": "Shows the measured room temperature and comfort setting. Controller writes are blocked. Display range ends at 30 °C."
+      },
+      "cwuControl": {
+        "title": "Experimental CWU control",
+        "type": "boolean",
+        "default": false,
+        "description": "Opt in to the test-only CWU HeaterCooler on a supported SKZP-02S V2.10. Preview only with a mocked Timel transport."
+      },
       "credentialsFile": {
         "title": "Credentials file (optional)",
         "type": "string",

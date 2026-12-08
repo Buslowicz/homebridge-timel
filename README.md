@@ -142,3 +142,35 @@ In Controller for HomeKit:
 
 The diagnostic fields are read-only. Invalid or missing values are unavailable
 and a reading expires after three minutes without a valid update.
+
+## Experimental controls on the review branch
+
+Both platform options are independent and default to false. Neither option
+sends a command at startup. Existing accessory UUIDs and diagnostic
+characteristics are retained.
+
+- `cwuControl` adds one CWU HeaterCooler. On selects automatic DHW and Off
+  selects Stop. The setpoint sends only DHWTempCmd in whole-degree steps
+  up to 60 °C. Active schedules are left in place. CWU will not be enabled
+  while a previously stored setpoint exceeds 60 °C. The diagnostic value
+  remains the value reported by Timel.
+- `co1Control` adds a room thermostat preview. Its comfort range ends at
+  30 °C. The configured comfort target is shown when Comfort is active.
+  Attempts to change the target or disable the circuit are rejected.
+  The public Timel web client submits CH1RoomTempCom for a legacy frame
+  that has CH1RoomTempCom and lacks C013. This confirms the frontend alias
+  selection. The actual V2.10 write and authoritative readback still
+  need verification before a transport path is enabled.
+
+An existing setpoint above a control limit remains visible in Controller
+for HomeKit diagnostics and appears unavailable on the constrained native
+target characteristic. Neither thermostat claims physical heating when
+activity is unmeasured. CWU commands require fresh SkzpData after the
+send. Acknowledged writes may be repeated at most once if a settled full
+reading shows the exact old mode and target. A retry's first fresh full
+readback is authoritative. Echoes, ambiguous writes, stale data, reboots
+and conflicts never authorize a repeat.
+
+Build for offline review with Node.js 24, `npm test` and
+`bash .github/scripts/pack-runtime.sh`. This branch build has no release
+or npm publication.
