@@ -122,25 +122,41 @@ const boilerDiagnostics = [
   ['BurnerHeating', 'Kocioł grzeje', 0, 1, { divisor: 1, boolean: true, extract: burnerHeating }],
   ['BoilerAlarm', 'Alarm kotła', 0, 1, { divisor: 1, boolean: true }],
 ];
+// Configured modes from the public Timel panel, not heating activity.
+const dhwModes = new Map([
+  ['Still_On', 'Automatyczne'], ['Stop', 'Stop'], ['Timer', 'Program czasowy'],
+  ['PumpStillOn', 'Pompa stale wł.'],
+]);
+const cwuDiagnostics = [
+  ['DHWTempCmd', 'Temperatura zadana CWU (°C)', 20, 85, { clearWhenUnavailable: true }],
+  ['DHWMode', 'Tryb CWU', undefined, undefined,
+    { maxLen: 64, extract: frame => dhwModes.get(frame.DHWMode), clearWhenUnavailable: true }],
+];
 const co1Diagnostics = [
   ['CH1MixTempAct', 'CO1 Supply Temperature (°C)', 0, 100],
   ['CH1MixTempCmd', 'CO1 Supply Target Temperature (°C)', 0, 100],
   ['CH1MixValueAct', 'CO1 Mixing Valve Opening (%)', 0, 100, { divisor: 1, unit: 'percentage' }],
+  ['CH1RoomTempCom', 'Temperatura komfortowa pokoju CO1 (°C)', 7, 50, { clearWhenUnavailable: true }],
 ];
 const readingDefinitions = [...sensors, ...fuelReadings,
-  ...boilerDiagnostics.filter(([field]) => field !== 'BoilerAlarm'), ...co1Diagnostics];
+  ...boilerDiagnostics.filter(([field]) => field !== 'BoilerAlarm'), ...cwuDiagnostics, ...co1Diagnostics];
 
 class Readings {
   values = new Map();
 
   accept(frame, now) {
     if (frame?.FrameType !== 'SkzpData') return;
-    for (const [field, , min, max, { divisor = 100, extract, boolean = false } = {}] of readingDefinitions) {
+    for (const [field, , min, max, { divisor = 100, extract, boolean = false, maxLen, clearWhenUnavailable } = {}] of readingDefinitions) {
       const raw = extract ? extract(frame) : frame[field];
+      if (maxLen !== undefined) {
+        if (typeof raw === 'string' && Buffer.byteLength(raw) <= maxLen) this.values.set(field, { value: raw, now });
+        else this.values.delete(field);
+        continue;
+      }
       const value = typeof raw === 'string' && /^-?\d+$/.test(raw) ? Number(raw) / divisor : NaN;
       if (value >= min && value <= max) {
         this.values.set(field, { value: boolean ? value === 1 : value, now });
-      } else if (boolean) {
+      } else if (boolean || clearWhenUnavailable) {
         // An authoritative frame with unknown status supersedes a prior state.
         this.values.delete(field);
       }
@@ -211,4 +227,4 @@ class TimelClient {
   }
 }
 
-module.exports = { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError };
+module.exports = { sensors, fuelReadings, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError };

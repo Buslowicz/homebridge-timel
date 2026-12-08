@@ -1,6 +1,6 @@
 'use strict';
 
-const { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
+const { sensors, fuelReadings, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 const contacts = [
@@ -55,6 +55,10 @@ class Platform {
         this.configureReadOnlyService(accessory, 'fuel-usage', 'Timel Fuel Usage', fuelReadings);
         this.configureReadOnlyService(accessory, 'boiler-diagnostics', 'Timel Boiler Diagnostics',
           boilerDiagnostics, hap.Units.CELSIUS);
+      } else if (field === 'DHWTempAct') {
+        service.setPrimaryService(true);
+        this.configureReadOnlyService(accessory, 'cwu-diagnostics', 'Timel CWU Diagnostics',
+          cwuDiagnostics, hap.Units.CELSIUS);
       } else if (field === 'CH1RoomTempAct') {
         service.setPrimaryService(true);
         this.configureReadOnlyService(accessory, 'co1-diagnostics', 'Timel CO1 Diagnostics',
@@ -120,19 +124,23 @@ class Platform {
       service = new hap.Service(name, serviceUuid);
       accessory.addService(service);
     }
-    for (const [field, label, minValue, maxValue, { divisor = 100, unit = defaultUnit, boolean = false } = {}] of readings) {
+    for (const [field, label, minValue, maxValue, { divisor = 100, unit = defaultUnit, boolean = false, maxLen, clearWhenUnavailable } = {}] of readings) {
       const uuid = hap.uuid.generate(namespace + '/' + field);
       let characteristic = service.characteristics.find(item => item.UUID === uuid);
       if (!characteristic) {
         characteristic = new hap.Characteristic(label, uuid, {
-          format: boolean ? hap.Formats.BOOL : hap.Formats.FLOAT,
+          format: maxLen !== undefined ? hap.Formats.STRING : boolean ? hap.Formats.BOOL : hap.Formats.FLOAT,
           perms: [hap.Perms.PAIRED_READ, hap.Perms.NOTIFY],
-          ...(boolean ? {} : { minValue, maxValue, minStep: 1 / divisor }),
-          ...(!boolean && unit !== undefined ? { unit } : {}),
+          ...(maxLen !== undefined ? { maxLen } : boolean ? {} : { minValue, maxValue, minStep: 1 / divisor }),
+          ...(!boolean && maxLen === undefined && unit !== undefined ? { unit } : {}),
         });
         service.addCharacteristic(characteristic);
       }
-      this.bindReading(field, characteristic);
+      if (clearWhenUnavailable) {
+        characteristic.getDefaultValue = () => null;
+        characteristic.value = null;
+      }
+      this.bindReading(field, characteristic, undefined, { clearWhenUnavailable });
     }
   }
 

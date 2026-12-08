@@ -124,3 +124,21 @@ also exposes **Kod alarmu** and **Opis alarmu** as read-only text. Multiple
 codes are listed in panel order. A long description ends with an ellipsis
 when it reaches the HomeKit text limit. A confirmed clear state shows **—**
 and **Brak alarmów**. Missing, invalid and stale readings are unavailable.
+
+## CWU and CO1 temperatures
+
+In Apple Home, the existing **CWU** temperature sensor shows the measured
+water temperature. The **CO1** temperature sensor shows the measured room
+temperature. The Home app presents these as temperature sensors.
+
+In Controller for HomeKit:
+
+- **Accessories → CWU → Timel CWU Diagnostics** shows **Temperatura zadana CWU
+  (°C)** and **Tryb CWU**. The mode is the controller's configured mode.
+- **Accessories → CO1 → Timel CO1 Diagnostics** shows **Temperatura komfortowa
+  pokoju CO1 (°C)** alongside the separate supply and mixing valve readings.
+  This is the configured room comfort value, including when an economy
+  setting or schedule is active.
+
+The diagnostic fields are read-only. Invalid or missing values are unavailable
+and a reading expires after three minutes without a valid update.

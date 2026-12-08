@@ -2,9 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Readings, TimelClient, sensors, fuelReadings, boilerDiagnostics, co1Diagnostics } = require('./telemetry');
+const { Readings, TimelClient, sensors, fuelReadings, boilerDiagnostics, cwuDiagnostics, co1Diagnostics } = require('./telemetry');
 const frame = { FrameType: 'SkzpData', BoilerTempAct: '6125', WeaTempAct: '-725',
-  DHWTempAct: '4850', CH1RoomTempAct: '2000', Bu24hFuel: '0', BuTotalFuel: '123456', BoilerTempCmd: '5732', ExhaustTempAct: '15678', CH1MixTempAct: '3662', CH1MixTempCmd: '3415',
+  DHWTempAct: '4850', DHWTempCmd: '5125', DHWMode: 'Timer', CH1RoomTempAct: '2000', CH1RoomTempCom: '2270', Bu24hFuel: '0', BuTotalFuel: '123456', BoilerTempCmd: '5732', ExhaustTempAct: '15678', CH1MixTempAct: '3662', CH1MixTempCmd: '3415',
   CH1MixValueAct: '47', DevStatus: 'MOD04703110100', Alarms: '00000000000L000000' };
 
 test('field decoding, ignored frames and independent expiry', () => {
@@ -20,7 +20,7 @@ test('field decoding, ignored frames and independent expiry', () => {
 });
 
 test('each reading enforces inclusive limits and integer string encoding', () => {
-  for (const [key, , min, max, { divisor = 100, extract } = {}] of [...sensors, ...fuelReadings, ...boilerDiagnostics, ...co1Diagnostics]) {
+  for (const [key, , min, max, { divisor = 100, extract } = {}] of [...sensors, ...fuelReadings, ...boilerDiagnostics, ...cwuDiagnostics, ...co1Diagnostics]) {
     if (extract || key === 'BoilerAlarm') continue;
     for (const [raw, expected] of [[String(min*divisor),min],[String(max*divisor),max],
       [String(min*divisor-1),undefined],[String(max*divisor+1),undefined],
@@ -93,6 +93,19 @@ test('alarm details match panel order and status, deduplicate codes, and bound P
     accept(invalid, 2);
     assert.deepEqual(values(2), [undefined, undefined, undefined]);
   }
+});
+
+test('room comfort and CWU target are independent readouts with no optimistic defaults', () => {
+  const r = new Readings();
+  const read = now => ['DHWTempAct', 'DHWTempCmd', 'DHWMode', 'CH1RoomTempAct',
+    'CH1RoomTempCom', 'CH1MixTempCmd'].map(k => r.get(k, now));
+  r.accept({ ...frame, DHWMode: 'Still_On', CH1RoomMode: 'Economy', CH1RoomTempCmd: '1800' }, 0);
+  assert.deepEqual(read(1), [48.5, 51.25, 'Automatyczne', 20, 22.7, 34.15]);
+  r.accept({ ...frame, FrameType: 'DataSent', DHWTempCmd: '7400', CH1RoomTempCom: '3450' }, 2);
+  assert.deepEqual(read(2), [48.5, 51.25, 'Automatyczne', 20, 22.7, 34.15]);
+  r.accept({ ...frame, DHWTempCmd: 'bogus', DHWMode: 'unrecognized', CH1RoomTempCom: undefined }, 3);
+  assert.deepEqual(read(3), [48.5, undefined, undefined, 20, undefined, 34.15]);
+  assert.deepEqual(read(180_003), Array(6).fill(undefined));
 });
 
 function transport(statuses) {
@@ -216,7 +229,16 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   }
   assert.equal(boiler.UUID, 'homebridge-timel-readonly/abc/BoilerTempAct');
   assert.equal(boiler.getService(Service.TemperatureSensor).primary, true);
-  assert.ok([outdoor, hotWater].every(accessory => accessory.services.length === 1));
+  assert.equal(outdoor.services.length, 1);
+  assert.equal(hotWater.UUID, 'homebridge-timel-readonly/abc/DHWTempAct');
+  assert.equal(hotWater.getService(Service.TemperatureSensor).primary, true);
+  const cwu = hotWater.getService('homebridge-timel/cwu-diagnostics');
+  const [waterTarget, waterMode] = cwu.characteristics;
+  assert.deepEqual(cwu.characteristics.map(c => [c.displayName, c.props]), [
+    ['Temperatura zadana CWU (°C)', { format: 'float', perms: ['pr', 'ev'],
+      minValue: 20, maxValue: 85, minStep: 0.01, unit: 'celsius' }],
+    ['Tryb CWU', { format: 'string', perms: ['pr', 'ev'], maxLen: 64 }],
+  ]);
   const fuel = boiler.getService('homebridge-timel/fuel-usage');
   const [daily, total] = fuel.characteristics;
   assert.equal(fuel.displayName, 'Timel Fuel Usage');
@@ -245,7 +267,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(co1.UUID, 'homebridge-timel-readonly/abc/CH1RoomTempAct');
   assert.equal(co1.getService(Service.TemperatureSensor).primary, true);
   const co1Service = co1.getService('homebridge-timel/co1-diagnostics');
-  const [supply, supplyTarget, opening] = co1Service.characteristics;
+  const [supply, supplyTarget, opening, comfort] = co1Service.characteristics;
   assert.equal(co1Service.displayName, 'Timel CO1 Diagnostics');
   assert.deepEqual(co1Service.characteristics.map(c => [c.UUID, c.displayName, c.props]), [
     ['homebridge-timel/co1-diagnostics/CH1MixTempAct', 'CO1 Supply Temperature (°C)',
@@ -254,6 +276,8 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
       { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 0.01, unit: 'celsius' }],
     ['homebridge-timel/co1-diagnostics/CH1MixValueAct', 'CO1 Mixing Valve Opening (%)',
       { format: 'float', perms: ['pr', 'ev'], minValue: 0, maxValue: 100, minStep: 1, unit: 'percentage' }],
+    ['homebridge-timel/co1-diagnostics/CH1RoomTempCom', 'Temperatura komfortowa pokoju CO1 (°C)',
+      { format: 'float', perms: ['pr', 'ev'], minValue: 7, maxValue: 50, minStep: 0.01, unit: 'celsius' }],
   ]);
   const temperatureChannels = first.channels.filter(c => c.fault && !c.clearWhenUnavailable);
   for (const ch of first.channels) assert.throws(ch.characteristic.get);
@@ -266,6 +290,9 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(total.get(), 1234.56);
   assert.equal(target.get(), 57.32);
   assert.equal(flue.get(), 156.78);
+  assert.equal(waterTarget.get(), 51.25);
+  assert.equal(waterMode.get(), 'Program czasowy');
+  assert.equal(comfort.get(), 22.7);
   assert.equal(modulation.get(), 47);
   assert.equal(heating.get(), true);
   assert.equal(alarm.get(), false);
@@ -303,7 +330,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(target.get(), 58.25);
   assert.throws(flue.get);
   assert.ok(flue.value instanceof Error);
-  for (const c of [supply, supplyTarget, opening]) {
+  for (const c of [supply, supplyTarget, opening, comfort]) {
     assert.throws(c.get);
     assert.ok(c.value instanceof Error);
   }
@@ -321,7 +348,13 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.throws(alarmContact.state.get);
   assert.equal(boiler.services.length, 3);
   assert.equal(co1.services.length, 2);
-  assert.deepEqual(co1Service.characteristics, [supply, supplyTarget, opening]);
+  assert.equal(hotWater.services.length, 2);
+  assert.deepEqual(cwu.characteristics, [waterTarget, waterMode]);
+  for (const type of ['Thermostat', 'HeaterCooler', 'Switch']) {
+    assert.equal(hotWater.getService(type), undefined);
+    assert.equal(co1.getService(type), undefined);
+  }
+  assert.deepEqual(co1Service.characteristics, [supply, supplyTarget, opening, comfort]);
   assert.deepEqual(fuel.characteristics, [daily, total]);
   assert.deepEqual(diagnostics.characteristics, [target, flue, modulation, heating, alarm]);
   assert.throws(flue.get);
