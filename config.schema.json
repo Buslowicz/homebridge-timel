@@ -17,6 +17,12 @@
         "type": "boolean",
         "default": true
       },
+      "cwuControl": {
+        "title": "Experimental CWU control",
+        "type": "boolean",
+        "default": false,
+        "description": "Opt in to the test-only CWU HeaterCooler on a supported SKZP-02S V2.10. Preview only with a mocked Timel transport."
+      },
       "credentialsFile": {
         "title": "Credentials file (optional)",
         "type": "string",

@@ -1,6 +1,7 @@
 'use strict';
 
 const { sensors, fuelReadings, boilerDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
+const { Cwu, minTarget, maxTarget, modes } = require('./cwu');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 const contacts = [
@@ -17,7 +18,9 @@ class Platform {
 
   constructor(log, config, api) {
     Object.assign(this, { log, config, api });
-    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile);
+    const enabled = config.cwuControl === true;
+    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile, enabled);
+    if (enabled) this.cwu = new Cwu(this.client, config.controllerId);
     api.on('didFinishLaunching', () => {
       this.configureSensors();
       this.refresh();
@@ -26,6 +29,7 @@ class Platform {
     });
     api.on('shutdown', () => {
       this.stopped = true;
+      this.cwu?.stop();
       clearInterval(this.timer);
       clearTimeout(this.next);
     });
@@ -59,12 +63,89 @@ class Platform {
         service.setPrimaryService(true);
         this.configureReadOnlyService(accessory, 'co1-diagnostics', 'Timel CO1 Diagnostics',
           co1Diagnostics, hap.Units.CELSIUS);
+      } else if (field === 'DHWTempAct') {
+        this.configureCwu(accessory, service);
       }
       if (!existing) this.api.registerPlatformAccessories(plugin, alias, [accessory]);
     }
     this.configureContacts();
     if (this.cached.size) this.api.unregisterPlatformAccessories(plugin, alias, [...this.cached.values()]);
     this.cached.clear();
+  }
+
+  configureCwu(accessory, temperature) {
+    const { hap } = this.api;
+    const S = hap.Service.HeaterCooler;
+    const existing = S && accessory.getService(S);
+    if (!this.cwu) {
+      if (existing) {
+        accessory.removeService(existing);
+        temperature.setHiddenService(false);
+        temperature.setPrimaryService(true);
+      }
+      return;
+    }
+    const service = existing ?? accessory.addService(S, 'CWU');
+    temperature.setHiddenService(true);
+    service.setPrimaryService(true);
+    const C = hap.Characteristic;
+    const temp = service.getCharacteristic(C.CurrentTemperature);
+    temp.setProps({ minValue: 0, maxValue: 100, minStep: 0.01 });
+    const active = service.getCharacteristic(C.Active);
+    const current = service.getCharacteristic(C.CurrentHeaterCoolerState);
+    const targetMode = service.getCharacteristic(C.TargetHeaterCoolerState);
+    targetMode.updateValue(C.TargetHeaterCoolerState.HEAT);
+    targetMode.setProps({ validValues: [C.TargetHeaterCoolerState.HEAT] });
+    const threshold = service.getCharacteristic(C.HeatingThresholdTemperature);
+    threshold.value = null;
+    threshold.setProps({ minValue: minTarget, maxValue: maxTarget, minStep: 1 });
+    const known = () => {
+      const reading = this.cwu.current();
+      if (modes.has(reading?.mode)) return reading;
+    };
+    for (const [characteristic, get] of [
+      [temp, () => this.cwu.current()?.actual],
+      [active, () => {
+        const reading = known();
+        if (reading) return reading.mode === 'Stop' ? C.Active.INACTIVE : C.Active.ACTIVE;
+      }],
+      [current, () => known()?.mode === 'Stop' ? C.CurrentHeaterCoolerState.INACTIVE : undefined],
+      [threshold, () => {
+        const target = this.cwu.current()?.target;
+        if (Number.isInteger(target)) return target;
+      }],
+    ]) {
+      characteristic.getDefaultValue = () => null;
+      characteristic.value = null;
+      this.bindValue(characteristic, undefined, get, true);
+    }
+    targetMode.onGet(() => C.TargetHeaterCoolerState.HEAT);
+    targetMode.onSet(value => {
+      if (value !== C.TargetHeaterCoolerState.HEAT) throw this.cwuError();
+    });
+    active.onSet(value => {
+      if (value !== C.Active.ACTIVE && value !== C.Active.INACTIVE) throw this.cwuError();
+      return this.setCwu('DHWMode', value === C.Active.ACTIVE ? 'Still_On' : 'Stop');
+    });
+    threshold.onSet(value => this.setCwu('DHWTempCmd', value));
+  }
+
+  cwuError() {
+    const { HapStatusError, HAPStatus } = this.api.hap;
+    return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  }
+
+  async setCwu(field, value) {
+    const outcome = await this.cwu.set(field, value);
+    this.refresh();
+    // HAP would cache the requested value after a successful SET. For a
+    // reconciled retry the authoritative value is available on GET instead.
+    if (outcome !== 'confirmed') {
+      this.log.warn?.(outcome === 'reconciled'
+        ? 'CWU retry reconciled. Read the current controller value.'
+        : 'CWU change unconfirmed.');
+      throw this.cwuError();
+    }
   }
 
   configureContacts() {
@@ -141,6 +222,10 @@ class Platform {
       const value = this.readings.get(field, performance.now());
       return value === undefined ? undefined : map(value);
     };
+    this.bindValue(characteristic, fault, getValue, clearWhenUnavailable);
+  }
+
+  bindValue(characteristic, fault, getValue, clearWhenUnavailable) {
     const { HapStatusError, HAPStatus } = this.api.hap;
     characteristic.onGet(() => {
       const value = getValue();
@@ -165,9 +250,11 @@ class Platform {
 
   async poll() {
     try {
+      const revision = this.cwu?.busy ? undefined : this.cwu?.revision;
       const frame = await this.client.read();
       if (this.stopped) return;
       this.readings.accept(frame, performance.now());
+      if (this.cwu && !this.cwu.busy && revision === this.cwu.revision) this.cwu.observe(frame);
       this.delay = 30000;
     } catch (error) {
       if (this.stopped) return;

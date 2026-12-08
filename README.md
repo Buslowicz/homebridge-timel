@@ -124,3 +124,38 @@ also exposes **Kod alarmu** and **Opis alarmu** as read-only text. Multiple
 codes are listed in panel order. A long description ends with an ellipsis
 when it reaches the HomeKit text limit. A confirmed clear state shows **—**
 and **Brak alarmów**. Missing, invalid and stale readings are unavailable.
+
+## Experimental CWU preview
+
+Version `0.1.10-cwu.0` is a branch build for offline review. To build it from
+the checked-out preview branch, use Node.js 24 and run `npm test` followed by
+`bash .github/scripts/pack-runtime.sh`. On an isolated Homebridge test
+installation, install the resulting file with
+`npm install -g ./release/buslowicz-homebridge-timel-0.1.10-cwu.0.tgz`.
+The release script verifies the archive and an offline installation.
+
+The platform setting `cwuControl` defaults to `false`. Leave it disabled in
+a real installation pending validation of the Apple Home interface. An
+isolated simulator can enable it with a mocked Timel transport. It replaces
+the visible CWU temperature service with one HeaterCooler service on the same
+accessory. Disabling the option restores the original temperature service.
+HEAT/On selects the Timel automatic DHW mode and Off selects Stop. The target
+dial sends only the setpoint. Unknown modes and schedules block changes.
+
+The public Timel boiler panel declares 20–85 °C for the DHW target and the
+numeric widget defaults to 1 °C steps. This preview uses those bounds with
+integer-degree writes on SKZP-02S V2.10. It leaves DHW hysteresis untouched.
+The panel's [public JavaScript](https://e.timel.pl/assets/index-D5er1beg.js)
+contains the field metadata, step logic and authenticated request shape.
+Two successive consistent controller readings are required at startup.
+A monotonic local timer bounds writes and readback. A single eligible retry
+requires an acknowledged first POST and a fresh full frame showing the exact
+original mode and target after settling. The next fresh frame determines the
+displayed state even if it disagrees. The HomeKit write reports an error after
+retry reconciliation to prevent HomeKit from caching the requested value.
+
+An enabled controller can be heating or waiting. HomeKit has no explicit
+unknown current HeaterCooler state, so the preview reports that characteristic
+as unavailable when actual heating is unknown. The native Apple Home display
+and dial with that characteristic unavailable still need device-side
+verification on a mock bridge before using the real controller.

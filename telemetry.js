@@ -2,6 +2,7 @@
 
 const { constants } = require('node:fs');
 const { open } = require('node:fs/promises');
+const { targetCommand } = require('./cwu');
 const { isAbsolute } = require('node:path');
 
 const maxCredentialsBytes = 4096;
@@ -165,17 +166,19 @@ class Readings {
 
 class TimelClient {
   #token;
-  constructor(id, env = process.env, request = fetch, credentialsFile) {
+  #cwuEnabled;
+  constructor(id, env = process.env, request = fetch, credentialsFile, cwuEnabled = false) {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) throw Error('Invalid controller ID');
     this.id = id;
     this.env = env;
     this.request = request;
     this.credentialsFile = credentialsFile;
+    this.#cwuEnabled = cwuEnabled === true;
   }
 
-  async call(path, options) {
+  async call(path, options, signal = AbortSignal.timeout(8000)) {
     return this.request('https://e.timel.pl/api/' + path, {
-      ...options, redirect: 'error', signal: AbortSignal.timeout(8000),
+      ...options, redirect: 'error', signal,
     });
   }
 
@@ -194,14 +197,34 @@ class TimelClient {
     this.#token = token;
   }
 
-  async read() {
+  async postCwu(body, signal) {
+    const keys = Object.keys(body);
+    const validMode = keys[0] === 'DHWMode' && ['Stop', 'Still_On'].includes(body.DHWMode);
+    const validTarget = keys[0] === 'DHWTempCmd' && typeof body.DHWTempCmd === 'string' &&
+      targetCommand(Number(body.DHWTempCmd) / 100) === body.DHWTempCmd;
+    if (!this.#cwuEnabled || !this.#token || keys.length !== 1 || !(validMode || validTarget)) {
+      throw Error('CWU write unavailable');
+    }
+    const res = await this.call('controllers/' + this.id + '/data', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + this.#token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }, signal);
+    if (res.status === 401) this.#token = undefined;
+    return res.ok;
+  }
+
+  async read({ signal, recoverAuth = true } = {}) {
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (!this.#token) await this.login();
+      if (!this.#token) {
+        if (!recoverAuth) throw Error('Telemetry authentication unavailable');
+        await this.login();
+      }
       const res = await this.call('controllers/' + this.id + '/data', {
         method: 'GET', headers: { Authorization: 'Bearer ' + this.#token },
-      });
+      }, signal);
       if (res.status === 401) {
         this.#token = undefined;
+        if (!recoverAuth) throw Error('Telemetry authentication failed');
         continue;
       }
       if (!res.ok) throw Error('Telemetry unavailable');
