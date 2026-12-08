@@ -17,6 +17,12 @@
         "type": "boolean",
         "default": true
       },
+      "co1Control": {
+        "title": "CO1 thermostat preview (read-only)",
+        "type": "boolean",
+        "default": false,
+        "description": "Shows the measured room temperature and comfort setting. Controller writes are blocked. Display range ends at 30 °C."
+      },
       "cwuControl": {
         "title": "Experimental CWU control",
         "type": "boolean",

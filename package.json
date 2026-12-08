@@ -1,6 +1,6 @@
 {
   "name": "@buslowicz/homebridge-timel",
-  "version": "0.1.10-cwu.0",
+  "version": "0.1.11-controls.0",
   "description": "Read-only Timel SKZP-02S temperature sensors",
   "main": "index.js",
   "keywords": [

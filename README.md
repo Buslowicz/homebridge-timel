@@ -125,37 +125,52 @@ codes are listed in panel order. A long description ends with an ellipsis
 when it reaches the HomeKit text limit. A confirmed clear state shows **—**
 and **Brak alarmów**. Missing, invalid and stale readings are unavailable.
 
-## Experimental CWU preview
+## CWU and CO1 temperatures
 
-Version `0.1.10-cwu.0` is a branch build for offline review. To build it from
-the checked-out preview branch, use Node.js 24 and run `npm test` followed by
-`bash .github/scripts/pack-runtime.sh`. On an isolated Homebridge test
-installation, install the resulting file with
-`npm install -g ./release/buslowicz-homebridge-timel-0.1.10-cwu.0.tgz`.
-The release script verifies the archive and an offline installation.
+In Apple Home, the existing **CWU** temperature sensor shows the measured
+water temperature. The **CO1** temperature sensor shows the measured room
+temperature. The Home app presents these as temperature sensors.
 
-The platform setting `cwuControl` defaults to `false`. Leave it disabled in
-a real installation pending validation of the Apple Home interface. An
-isolated simulator can enable it with a mocked Timel transport. It replaces
-the visible CWU temperature service with one HeaterCooler service on the same
-accessory. Disabling the option restores the original temperature service.
-HEAT/On selects the Timel automatic DHW mode and Off selects Stop. The target
-dial sends only the setpoint. Unknown modes and schedules block changes.
+In Controller for HomeKit:
 
-The public Timel boiler panel declares 20–85 °C for the DHW target and the
-numeric widget defaults to 1 °C steps. This preview uses those bounds with
-integer-degree writes on SKZP-02S V2.10. It leaves DHW hysteresis untouched.
-The panel's [public JavaScript](https://e.timel.pl/assets/index-D5er1beg.js)
-contains the field metadata, step logic and authenticated request shape.
-Two successive consistent controller readings are required at startup.
-A monotonic local timer bounds writes and readback. A single eligible retry
-requires an acknowledged first POST and a fresh full frame showing the exact
-original mode and target after settling. The next fresh frame determines the
-displayed state even if it disagrees. The HomeKit write reports an error after
-retry reconciliation to prevent HomeKit from caching the requested value.
+- **Accessories → CWU → Timel CWU Diagnostics** shows **Temperatura zadana CWU
+  (°C)** and **Tryb CWU**. The mode is the controller's configured mode.
+- **Accessories → CO1 → Timel CO1 Diagnostics** shows **Temperatura komfortowa
+  pokoju CO1 (°C)** alongside the separate supply and mixing valve readings.
+  This is the configured room comfort value, including when an economy
+  setting or schedule is active.
 
-An enabled controller can be heating or waiting. HomeKit has no explicit
-unknown current HeaterCooler state, so the preview reports that characteristic
-as unavailable when actual heating is unknown. The native Apple Home display
-and dial with that characteristic unavailable still need device-side
-verification on a mock bridge before using the real controller.
+The diagnostic fields are read-only. Invalid or missing values are unavailable
+and a reading expires after three minutes without a valid update.
+
+## Experimental controls on the review branch
+
+Both platform options are independent and default to false. Neither option
+sends a command at startup. Existing accessory UUIDs and diagnostic
+characteristics are retained.
+
+- `cwuControl` adds one CWU HeaterCooler. On selects automatic DHW and Off
+  selects Stop. The setpoint sends only DHWTempCmd in whole-degree steps
+  up to 60 °C. Active schedules are left in place. CWU will not be enabled
+  while a previously stored setpoint exceeds 60 °C. The diagnostic value
+  remains the value reported by Timel.
+- `co1Control` adds a room thermostat preview. Its comfort range ends at
+  30 °C. The configured comfort target is shown when Comfort is active.
+  Attempts to change the target or disable the circuit are rejected.
+  The public Timel web client submits CH1RoomTempCom for a legacy frame
+  that has CH1RoomTempCom and lacks C013. This confirms the frontend alias
+  selection. The actual V2.10 write and authoritative readback still
+  need verification before a transport path is enabled.
+
+An existing setpoint above a control limit remains visible in Controller
+for HomeKit diagnostics and appears unavailable on the constrained native
+target characteristic. Neither thermostat claims physical heating when
+activity is unmeasured. CWU commands require fresh SkzpData after the
+send. Acknowledged writes may be repeated at most once if a settled full
+reading shows the exact old mode and target. A retry's first fresh full
+readback is authoritative. Echoes, ambiguous writes, stale data, reboots
+and conflicts never authorize a repeat.
+
+Build for offline review with Node.js 24, `npm test` and
+`bash .github/scripts/pack-runtime.sh`. This branch build has no release
+or npm publication.

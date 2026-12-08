@@ -109,9 +109,9 @@ test('schedule, unsupported firmware, invalid target and missing precondition bl
   prime(changes);
   assert.equal(await cwu.set('DHWMode', 'Stop'), 'unconfirmed');
   assert.equal(await cwu.set('DHWTempCmd', 51), 'unconfirmed');
-  for (const input of [19, 86, 47.5, '48', NaN]) assert.equal(targetCommand(input), undefined);
+  for (const input of [19, 61, 86, 47.5, '48', NaN]) assert.equal(targetCommand(input), undefined);
   assert.equal(targetCommand(20), '2000');
-  assert.equal(targetCommand(85), '8500');
+  assert.equal(targetCommand(60), '6000');
   assert.deepEqual(posts, []);
   assert.equal(cwu.observe(sample(2, { DevType: 'SKZP-02S V9.99' })), 'invalid');
   assert.equal(cwu.current(), undefined);
@@ -142,11 +142,26 @@ test('transport is off by default and opt-in sends only the authenticated CWU fi
   const client = make(true);
   await client.read();
   await assert.rejects(client.postCwu({ DHWMode: 'Stop', DHWTempCmd: '4700' }));
-  await assert.rejects(client.postCwu({ DHWTempCmd: '8501' }));
-  assert.ok(await client.postCwu({ DHWTempCmd: '4800' }));
+  for (const invalid of ['6001', '6100', '8500', 'NaN', '1900']) {
+    await assert.rejects(client.postCwu({ DHWTempCmd: invalid }));
+  }
+  assert.ok(await client.postCwu({ DHWTempCmd: '6000' }));
   assert.equal(calls.length, 3);
   assert.equal(calls[2].url, `https://e.timel.pl/api/controllers/${device}/data`);
-  assert.deepEqual(JSON.parse(calls[2].body), { DHWTempCmd: '4800' });
+  assert.deepEqual(JSON.parse(calls[2].body), { DHWTempCmd: '6000' });
   assert.equal(calls[2].headers.Authorization, 'Bearer fixture');
   assert.equal(calls[2].redirect, 'error');
+});
+
+test('old targets above 60 remain readable and can be lowered with no mode write', async () => {
+  const high = { DHWTempCmd: '7150' };
+  const { cwu, prime, posts } = setup([
+    sample(1, high), sample(1, high), sample(3, { DHWTempCmd: '6000' }),
+  ]);
+  prime(high);
+  assert.equal(cwu.current().target, 71.5);
+  assert.equal(await cwu.set('DHWMode', 'Still_On'), 'unconfirmed');
+  assert.equal(await cwu.set('DHWTempCmd', 60), 'confirmed');
+  assert.deepEqual(posts, [{ DHWTempCmd: '6000' }]);
+  assert.equal(cwu.current().mode, 'Stop');
 });

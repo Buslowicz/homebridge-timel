@@ -3,7 +3,8 @@
 const { setTimeout: sleep } = require('node:timers/promises');
 
 const minTarget = 20;
-const maxTarget = 85;
+const maxTarget = 60;
+const controllerReadMax = 85;
 const maxAge = 45_000;
 const modes = new Set(['Stop', 'Still_On']);
 const sameCommandState = (a, b) => a.mode === b.mode && a.target === b.target;
@@ -22,7 +23,7 @@ function parseFrame(frame, device) {
   const number = (raw, min, max) => typeof raw === 'string' && /^\d{1,5}$/.test(raw) &&
     Number(raw) >= min && Number(raw) <= max;
   if (!time || !uptime || typeof frame.DHWMode !== 'string' || !/^[A-Za-z_0-9]{1,24}$/.test(frame.DHWMode) ||
-      !number(frame.DHWTempCmd, minTarget * 100, maxTarget * 100) ||
+      !number(frame.DHWTempCmd, minTarget * 100, controllerReadMax * 100) ||
       !number(frame.DHWTempAct, 0, 10000) || !number(frame.BoilerTempAct, 0, 10000)) return;
   const seconds = ([, h, m, s]) => Number(h) * 3600 + Number(m) * 60 + Number(s);
   return { clock: seconds(time), uptime: Number(uptime[1]) * 86400 + seconds(uptime.slice(1)),
@@ -108,6 +109,9 @@ class Cwu {
       }
       const expected = { ...baseline, [field === 'DHWMode' ? 'mode' : 'target']: value };
       if (sameCommandState(expected, baseline)) return 'confirmed';
+      // A pre-existing out-of-range setpoint is kept as telemetry. Never
+      // turn that stored setpoint on as a side effect of enabling CWU.
+      if (field === 'DHWMode' && value === 'Still_On' && baseline.target > maxTarget) return 'unconfirmed';
       let eligible = await post();
       let retried = false;
       await pause(this.settleMs);
