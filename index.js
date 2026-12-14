@@ -1,13 +1,24 @@
 'use strict';
 
-const { sensors, fuelReadings, validFuelCorrection, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
-const { Cwu, Co1, comfortField, targetCommand, comfortCommand, modes, temperatureRanges } = require('./cwu');
+const { sensors, co2Sensor, fuelReadings, validFuelCorrection, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
+const { Cwu, Co1, Co2, comfortField, co2ComfortField, targetCommand, comfortCommand, modes, temperatureRanges } = require('./cwu');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 const contacts = [
   ['BurnerHeating', 'Kocioł grzeje'],
   ['BoilerAlarm', 'Alarm kotła'],
 ];
+
+const accessoryNameKey = {
+  DHWTempAct: 'cwuName',
+  CH1RoomTempAct: 'co1Name',
+  CH2RoomTempAct: 'co2Name',
+};
+function customName(value) {
+  if (typeof value !== 'string') return;
+  const name = value.trim();
+  if (name && Buffer.byteLength(name, 'utf8') <= 64 && !/[\x00-\x1f\x7f]/.test(name)) return name;
+}
 
 class Platform {
   cached = new Map();
@@ -24,13 +35,15 @@ class Platform {
     Object.assign(this, { log, config, api });
     const cwuEnabled = config.cwuControl === true;
     const co1Enabled = config.co1Control === true;
+    const co2Enabled = config.co2Control === true;
     const correction = config.fuelCorrectionFactor;
     this.fuelFactor = validFuelCorrection(correction) ? correction : 1;
     if (correction !== undefined && !validFuelCorrection(correction)) log.warn?.('Invalid fuel correction factor; using 1.');
     this.ranges = temperatureRanges(config, message => log.warn?.(message));
-    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile, cwuEnabled, co1Enabled, this.ranges);
+    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile, cwuEnabled, co1Enabled, this.ranges, co2Enabled);
     if (cwuEnabled) this.cwu = new Cwu(this.client, config.controllerId, { range: this.ranges.cwu });
     if (co1Enabled) this.co1 = new Co1(this.client, config.controllerId, { range: this.ranges.co1 });
+    if (co2Enabled) this.co2 = new Co2(this.client, config.controllerId, { range: this.ranges.co2 });
     api.on('didFinishLaunching', () => {
       this.configureSensors();
       this.refresh();
@@ -43,6 +56,7 @@ class Platform {
       this.stopped = true;
       this.cwu?.stop();
       this.co1?.stop();
+      this.co2?.stop();
       clearInterval(this.timer);
       clearTimeout(this.next);
       clearTimeout(this.cwuNotifyTimer);
@@ -56,18 +70,25 @@ class Platform {
   configureSensors() {
     const { hap, platformAccessory: Accessory } = this.api;
     const C = hap.Characteristic;
-    for (const [field, name, minValue, maxValue] of sensors) {
+    const definitions = this.co2 ? [...sensors, co2Sensor] : sensors;
+    for (const [field, name, minValue, maxValue, options = {}] of definitions) {
       if (field === 'WeaTempAct' && this.config.outdoor === false) continue;
       const uuid = hap.uuid.generate(['homebridge-timel-readonly', this.config.controllerId, field].join('/'));
       const existing = this.cached.get(uuid);
-      const accessory = existing ?? new Accessory(name, uuid);
+      const aliasKey = accessoryNameKey[field];
+      const configured = aliasKey ? this.config[aliasKey] : undefined;
+      const displayName = customName(configured);
+      if (configured !== undefined && configured !== '' && !displayName) this.log.warn?.(`Invalid ${aliasKey}; using the default name.`);
+      const accessory = existing ?? new Accessory(displayName ?? name, uuid);
       this.cached.delete(uuid);
       const service = accessory.getService(hap.Service.TemperatureSensor)
-        ?? accessory.addService(hap.Service.TemperatureSensor, name);
+        ?? accessory.addService(hap.Service.TemperatureSensor, displayName ?? name);
       const temp = service.getCharacteristic(C.CurrentTemperature);
       temp.setProps({ minValue, maxValue, minStep: 0.01 });
       const fault = service.getCharacteristic(C.StatusFault);
-      this.bindReading(field, temp, fault);
+      this.bindReading(field, temp, fault, { clearWhenUnavailable: options.clearWhenUnavailable });
+      let controlService;
+      let controlName;
       if (field === 'BoilerTempAct') {
         service.setPrimaryService(true);
         this.configureReadOnlyService(accessory, 'fuel-usage', 'Timel Fuel Usage', fuelReadings, undefined, this.fuelFactor);
@@ -77,18 +98,46 @@ class Platform {
         service.setPrimaryService(true);
         this.configureReadOnlyService(accessory, 'cwu-diagnostics', 'Timel CWU Diagnostics',
           cwuDiagnostics, hap.Units.CELSIUS);
-        this.configureCwu(accessory, service);
+        controlService = this.configureCwu(accessory, service);
+        controlName = 'CWU';
       } else if (field === 'CH1RoomTempAct') {
         service.setPrimaryService(true);
         this.configureReadOnlyService(accessory, 'co1-diagnostics', 'Timel CO1 Diagnostics',
           co1Diagnostics, hap.Units.CELSIUS);
-        this.configureCo1(accessory, service);
+        controlName = 'Podłogówka';
+        controlService = this.configureRoomThermostat(accessory, service, this.co1, this.ranges.co1, 'CO1', comfortField, controlName);
+      }
+      if (field === 'CH2RoomTempAct') {
+        controlName = 'CO2';
+        controlService = this.configureRoomThermostat(accessory, service, this.co2, this.ranges.co2, 'CO2', co2ComfortField, controlName);
+      }
+      if (aliasKey && (displayName || accessory.context?.timelCustomName)) {
+        this.applyAccessoryName(accessory, service, controlService, displayName, name, controlName);
+        if (existing) this.api.updatePlatformAccessories?.([accessory]);
       }
       if (!existing) this.api.registerPlatformAccessories(plugin, alias, [accessory]);
     }
     this.configureContacts();
     if (this.cached.size) this.api.unregisterPlatformAccessories(plugin, alias, [...this.cached.values()]);
     this.cached.clear();
+  }
+
+  applyAccessoryName(accessory, sensor, control, preferred, fallback, controlFallback) {
+    const { hap } = this.api;
+    const name = preferred ?? fallback;
+    accessory.displayName = name;
+    accessory.context ??= {};
+    if (preferred) accessory.context.timelCustomName = true;
+    else delete accessory.context.timelCustomName;
+    const info = accessory.getService(hap.Service.AccessoryInformation);
+    const updateName = (service, value) => {
+      if (!service) return;
+      service.displayName = value;
+      service.getCharacteristic(hap.Characteristic.Name).updateValue(value);
+    };
+    if (info) info.getCharacteristic(hap.Characteristic.Name).updateValue(name);
+    updateName(sensor, name);
+    updateName(control, preferred ?? controlFallback);
   }
 
   configureCwu(accessory, temperature) {
@@ -157,6 +206,7 @@ class Platform {
       if (!targetCommand(value, this.ranges.cwu)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
       return this.setControl(this.cwu, 'CWU', 'DHWTempCmd', value, threshold);
     });
+    return service;
   }
 
   controlUnavailable() {
@@ -221,11 +271,11 @@ class Platform {
     this.cwuNotifyTimer.unref?.();
   }
 
-  configureCo1(accessory, temperature) {
+  configureRoomThermostat(accessory, temperature, control, range, label, field, name) {
     const { hap } = this.api;
     const S = hap.Service.Thermostat;
     const existing = S && accessory.getService(S);
-    if (!this.co1) {
+    if (!control) {
       if (existing) {
         accessory.removeService(existing);
         temperature.setHiddenService(false);
@@ -233,7 +283,7 @@ class Platform {
       }
       return;
     }
-    const service = existing ?? accessory.addService(S, 'Podłogówka');
+    const service = existing ?? accessory.addService(S, name);
     temperature.setHiddenService(true);
     service.setPrimaryService(true);
     const C = hap.Characteristic;
@@ -241,7 +291,7 @@ class Platform {
     current.setProps({ minValue: -20, maxValue: 65, minStep: 0.01 });
     const target = service.getCharacteristic(C.TargetTemperature);
     target.value = null;
-    target.setProps({ minValue: this.ranges.co1.min, maxValue: this.ranges.co1.max, minStep: 0.1 });
+    target.setProps({ minValue: range.min, maxValue: range.max, minStep: 0.1 });
     const mode = service.getCharacteristic(C.TargetHeatingCoolingState);
     mode.updateValue(C.TargetHeatingCoolingState.HEAT);
     mode.setProps({ validValues: [C.TargetHeatingCoolingState.HEAT] });
@@ -255,17 +305,17 @@ class Platform {
       if (value !== C.TemperatureDisplayUnits.CELSIUS) throw this.controlUnavailable();
     });
     target.onSet(value => {
-      if (!comfortCommand(value, this.ranges.co1)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
-      return this.setControl(this.co1, 'CO1', comfortField, value);
+      if (!comfortCommand(value, range)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
+      return this.setControl(control, label, field, value);
     });
     for (const [characteristic, get] of [
-      [current, () => this.co1.current()?.actual],
+      [current, () => control.current()?.actual ?? (label === 'CO2' ? this.readings.get('CH2RoomTempAct', performance.now()) : undefined)],
       [target, () => {
-        const state = this.co1.current();
-        if (state?.roomMode === 'Comfort' && state.circuit === 'Active' && comfortCommand(state.target, this.ranges.co1)) return state.target;
+        const state = control.current();
+        if (state?.roomMode === 'Comfort' && state.circuit === 'Active' && comfortCommand(state.target, range)) return state.target;
       }],
       [service.getCharacteristic(C.CurrentHeatingCoolingState), () => {
-        const state = this.co1.current();
+        const state = control.current();
         if (state?.pump !== undefined) return state.pump ? C.CurrentHeatingCoolingState.HEAT : C.CurrentHeatingCoolingState.OFF;
       }],
     ]) {
@@ -273,6 +323,7 @@ class Platform {
       characteristic.value = null;
       this.bindValue(characteristic, undefined, get, true);
     }
+    return service;
   }
 
   configureContacts() {
@@ -393,6 +444,7 @@ class Platform {
         this.readings.accept(frame, now);
         const outcome = this.cwu?.observe(frame);
         this.co1?.observe(frame);
+        this.co2?.observe(frame);
         if (now < this.cwuReadbackUntil && outcome === 'fresh') this.notifyCwuReadback();
       }
       this.delay = 30000;

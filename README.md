@@ -152,8 +152,8 @@ for operating temperatures. Higher tank setpoints increase scald risk if
 the water delivered to taps is not safely limited. See
 [ASHRAE: Service Water Heating](https://handbook.ashrae.org/Handbooks/A15/IP/a15_ch50/a15_ch50_ip.aspx).
 
-Both switches are experimental and have been tested with simulated controller
-responses, not by writing to live hardware. A write requires fresh
+CWU and CO1 are opt-in. The optional CO2 thermostat is experimental and has
+only been tested with simulated controller responses. A write requires fresh
 `SkzpData` from the supported controller. The plugin ignores `DataToSend`
 and `DataSent` and only retries once, when an acknowledged write is followed
 by a fresh full reading showing the exact old setting. After the retry it
@@ -165,6 +165,22 @@ commands, ambiguous writes, and stale readings don't authorize a repeat.
 Current heating status follows the controller's pump outputs, not a sensor
 measurement of delivered heat. Existing diagnostic values remain read-only
 and show the controller's actual configured settings even outside the controls' ranges.
+
+## Accessory names and the optional CO2 sensor
+
+Use `cwuName` and `co1Name` in the Homebridge plugin settings to rename
+the existing CWU and CO1 accessories. The names apply to the temperature
+sensor and the control tile, if enabled. Restart the bridge after saving;
+the plugin keeps the same accessory identifiers. Apple Home may retain a
+name you previously set in the Home app. If so, rename it there too.
+
+Enable `co2Control` to show the second room thermostat and use `co2Name`
+to rename it. It is hidden by default. It controls only the room comfort
+setpoint when Timel provides the CO2 fields used by its web panel (`C113`
+setpoint, `C116` room mode, and an active circuit). Missing or unsupported
+fields do not authorize writes. It does not switch the circuit or adjust
+supply temperature. Its default range is 7–30 °C and can be customized with
+`co2MinTemp` and `co2MaxTemp`.
 
 ## Fuel correction
 

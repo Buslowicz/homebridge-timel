@@ -2,7 +2,7 @@
 
 const { constants } = require('node:fs');
 const { open } = require('node:fs/promises');
-const { targetCommand, comfortCommand, comfortField } = require('./cwu');
+const { targetCommand, comfortCommand, comfortField, co2ComfortField } = require('./cwu');
 const { isAbsolute } = require('node:path');
 
 const maxCredentialsBytes = 4096;
@@ -59,6 +59,10 @@ const sensors = [
   ['DHWTempAct', 'CWU', 0, 100],
   ['CH1RoomTempAct', 'CO1', -20, 65],
 ];
+
+// C108 is the second circuit's room sensor in the Timel web panel.
+const co2Sensor = ['CH2RoomTempAct', 'CO2', -20, 65,
+  { extract: frame => frame.C108 ?? frame.CH2RoomTempAct, clearWhenUnavailable: true }];
 
 // Timel sends hundredths of a kilogram, the same encoding used by the fuel dashboard.
 const fuelReadings = [
@@ -144,7 +148,7 @@ const co1Diagnostics = [
   ['CH1MixValueAct', 'CO1 Mixing Valve Opening (%)', 0, 100, { divisor: 1, unit: 'percentage' }],
   ['CH1RoomTempCom', 'Temperatura komfortowa pokoju CO1 (°C)', 7, 50, { clearWhenUnavailable: true }],
 ];
-const readingDefinitions = [...sensors, ...fuelReadings,
+const readingDefinitions = [...sensors, co2Sensor, ...fuelReadings,
   ...boilerDiagnostics.filter(([field]) => field !== 'BoilerAlarm'), ...cwuDiagnostics, ...co1Diagnostics];
 
 class Readings {
@@ -189,8 +193,9 @@ class TimelClient {
   #token;
   #cwuEnabled;
   #co1Enabled;
+  #co2Enabled;
   #ranges;
-  constructor(id, env = process.env, request = fetch, credentialsFile, cwuEnabled = false, co1Enabled = false, ranges) {
+  constructor(id, env = process.env, request = fetch, credentialsFile, cwuEnabled = false, co1Enabled = false, ranges, co2Enabled = false) {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) throw Error('Invalid controller ID');
     this.id = id;
     this.env = env;
@@ -198,6 +203,7 @@ class TimelClient {
     this.credentialsFile = credentialsFile;
     this.#cwuEnabled = cwuEnabled === true;
     this.#co1Enabled = co1Enabled === true;
+    this.#co2Enabled = co2Enabled === true;
     this.#ranges = ranges;
   }
 
@@ -241,6 +247,14 @@ class TimelClient {
     return this.#postControl(body, signal);
   }
 
+  async postCo2(body, signal) {
+    if (!this.#co2Enabled || !this.#token || Object.keys(body).length !== 1 ||
+        typeof body[co2ComfortField] !== 'string' || comfortCommand(Number(body[co2ComfortField]) / 100, this.#ranges?.co2) !== body[co2ComfortField]) {
+      throw Error('CO2 write unavailable');
+    }
+    return this.#postControl(body, signal);
+  }
+
   async #postControl(body, signal) {
     const res = await this.call('controllers/' + this.id + '/data', {
       method: 'POST', headers: { Authorization: 'Bearer ' + this.#token, 'Content-Type': 'application/json' },
@@ -271,4 +285,4 @@ class TimelClient {
   }
 }
 
-module.exports = { sensors, fuelReadings, validFuelCorrection, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError };
+module.exports = { sensors, co2Sensor, fuelReadings, validFuelCorrection, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError };

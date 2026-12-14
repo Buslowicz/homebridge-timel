@@ -17,8 +17,14 @@
         "type": "boolean",
         "default": true
       },
+      "co1Name": {
+        "title": "CO1 accessory name (optional)",
+        "type": "string",
+        "maxLength": 64,
+        "description": "Custom name for the CO1 sensor and thermostat. Leave blank for the original names."
+      },
       "co1Control": {
-        "title": "CO1 room thermostat (experimental)",
+        "title": "CO1 room thermostat",
         "type": "boolean",
         "default": false,
         "description": "Enable control of the CO1 room comfort target when CO1 is active in Comfort mode. Does not switch the circuit or change the supply temperature."
@@ -39,8 +45,14 @@
         "maximum": 50,
         "description": "Room comfort temperature, in 0.1 °C steps. Does not change the supply temperature limit."
       },
+      "cwuName": {
+        "title": "CWU accessory name (optional)",
+        "type": "string",
+        "maxLength": 64,
+        "description": "Custom name for the CWU sensor and water-heater tile. Leave blank for CWU."
+      },
       "cwuControl": {
-        "title": "CWU water heater (experimental)",
+        "title": "CWU water heater",
         "type": "boolean",
         "default": false,
         "description": "Enable On/Off and hot-water target control on SKZP-02S V2.10. Does not change a controller schedule."
@@ -60,6 +72,34 @@
         "minimum": 20,
         "maximum": 85,
         "description": "Whole degrees. This is the tank setpoint, not a safe tap temperature. Keep the default unless your installation is rated and has suitable anti-scald protection."
+      },
+      "co2Control": {
+        "title": "CO2 room thermostat (experimental)",
+        "type": "boolean",
+        "default": false,
+        "description": "Show the second room thermostat. Control is available only when Timel reports a supported CO2 comfort setpoint and active circuit. Does not switch the pump."
+      },
+      "co2MinTemp": {
+        "title": "CO2 minimum room setpoint (°C)",
+        "type": "number",
+        "default": 7,
+        "minimum": 7,
+        "maximum": 50,
+        "description": "Room comfort temperature, in 0.1 °C steps. Must be lower than the CO2 maximum."
+      },
+      "co2MaxTemp": {
+        "title": "CO2 maximum room setpoint (°C)",
+        "type": "number",
+        "default": 30,
+        "minimum": 7,
+        "maximum": 50,
+        "description": "Room comfort temperature, in 0.1 °C steps. Does not change the supply temperature limit."
+      },
+      "co2Name": {
+        "title": "CO2 accessory name (optional)",
+        "type": "string",
+        "maxLength": 64,
+        "description": "Custom name for the optional CO2 temperature sensor. Leave blank for CO2."
       },
       "credentialsFile": {
         "title": "Credentials file (optional)",

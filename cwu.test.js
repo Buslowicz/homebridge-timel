@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Cwu, Co1, comfortCommand, targetCommand, temperatureRanges } = require('./cwu');
+const { Cwu, Co1, Co2, comfortCommand, targetCommand, temperatureRanges } = require('./cwu');
 const { TimelClient } = require('./telemetry');
 
 const device = 'fixture-cwu';
@@ -26,6 +26,7 @@ function setup(reads = [], acknowledgments = [], Control = Cwu, range) {
       if (next instanceof Error) throw next;
       return next;
     },
+    async postCo2(body, signal) { return this.postCwu(body, signal); },
     async postCo1(body, signal) { return this.postCwu(body, signal); },
     async postCwu(body, signal) {
       assert.ok(signal instanceof AbortSignal);
@@ -238,10 +239,10 @@ test('CWU accepts the dated Timel firmware format used on the actual controller'
 });
 
 test('temperature configuration defaults and malformed pairs fall back independently', () => {
-  const defaults={cwu:{min:20,max:60},co1:{min:7,max:30}};
+  const defaults={cwu:{min:20,max:60},co1:{min:7,max:30},co2:{min:7,max:30}};
   assert.deepEqual(temperatureRanges(),defaults);
   assert.deepEqual(temperatureRanges({cwuMinTemp:40,cwuMaxTemp:65,co1MinTemp:10.1,co1MaxTemp:31.2}),
-    {cwu:{min:40,max:65},co1:{min:10.1,max:31.2}});
+    {...defaults,cwu:{min:40,max:65},co1:{min:10.1,max:31.2}});
   const warnings=[];
   for(const config of [{cwuMaxTemp:90},{cwuMinTemp:19},{cwuMinTemp:60},{cwuMaxTemp:50.5},{cwuMaxTemp:null},
     {cwuMaxTemp:'65'},{co1MinTemp:6.9},{co1MaxTemp:50.1},{co1MinTemp:8.05},{co1MinTemp:31}]) {
@@ -294,4 +295,46 @@ test('CWU confirms the requested field without resending when the other field ch
   prime();
   assert.equal(await cwu.set('DHWTempCmd',49.5),'confirmed');
   assert.deepEqual(posts,[{DHWTempCmd:'4950'}]);
+});
+
+test('CO2 matches the coded Timel room fields, waits for readback, and does not touch CO1', async () => {
+  const co2={C108:'1840',C112:'1',C113:'1970',C116:'2',CH2Mode:'Active',CH1RoomTempCom:'2150',DevStatus:'MOD04803211100'};
+  const {cwu,prime,posts}=setup([sample(1,co2),{FrameType:'DataSent'},sample(3,{...co2,C113:'2020'})],[],Co2);
+  prime(co2);
+  assert.equal(cwu.current().actual,18.4);
+  assert.equal(cwu.current().pump,true);
+  assert.equal(await cwu.set('CH1RoomTempCom',20.2),'unconfirmed');
+  assert.equal(await cwu.set('C113',20.2),'confirmed');
+  assert.deepEqual(posts,[{C113:'2020'}]);
+  assert.equal(cwu.current().target,20.2);
+  for (const change of [{CH2Mode:'Stop'},{C112:'2'},{C116:'1'},{C108:'30000'}]) {
+    const row={...co2,...change};
+    const disabled=setup([sample(1,row)],[],Co2);
+    disabled.prime(row);
+    assert.equal(await disabled.cwu.set('C113',20.2),'unconfirmed');
+    assert.deepEqual(disabled.posts,[]);
+  }
+  assert.equal(cwu.observe(sample(4,{...co2,C113:undefined,CH2RoomTempCom:'1970'})),'invalid');
+});
+
+test('CO2 transport opt-in is independent and only writes the supported bounded comfort field', async () => {
+  const requests=[];
+  const request = async (url, opts) => {
+    requests.push({url,...opts});
+    return Response.json(url.endsWith('/login') ? { token:'fixture' } : base);
+  };
+  const env={TIMEL_EMAIL:'fixture@example.invalid',TIMEL_PASSWORD:'fixture'};
+  const ranges=temperatureRanges({co2MinTemp:14,co2MaxTemp:29});
+  const disabled=new TimelClient(device,env,request,undefined,true,true,ranges);
+  await disabled.read();
+  await assert.rejects(disabled.postCo2({C113:'1950'}));
+  const co2Only=new TimelClient(device,env,request,undefined,false,false,ranges,true);
+  await co2Only.read();
+  for (const body of [{C113:'3000'},{C113:'1390'},{C113:'2191'},{C113:'1950',C112:'0'},{CH2RoomTempCom:'1950'}]) {
+    await assert.rejects(co2Only.postCo2(body));
+  }
+  await assert.rejects(co2Only.postCo1({CH1RoomTempCom:'1950'}));
+  assert.equal(requests.filter(r=>r.method==='POST').length,2);
+  assert.ok(await co2Only.postCo2({C113:'1950'}));
+  assert.deepEqual(JSON.parse(requests.at(-1).body),{C113:'1950'});
 });
