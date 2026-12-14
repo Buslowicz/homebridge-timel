@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Cwu, targetCommand } = require('./cwu');
+const { Cwu, Co1, comfortCommand, targetCommand } = require('./cwu');
 const { TimelClient } = require('./telemetry');
 
 const device = 'fixture-cwu';
@@ -15,10 +15,10 @@ function sample(sec, changes = {}, utc = 86398 + sec, up = 100 + sec) {
   return { ...base, TimeStamp: hhmmss, UpTime: `0d0h${Math.floor(up / 60)}m${up % 60}s`, ...changes };
 }
 
-function setup(reads = [], acknowledgments = []) {
+function setup(reads = [], acknowledgments = [], Control = Cwu) {
   let now = 0;
   const posts = [];
-  const cwu = new Cwu({
+  const cwu = new Control({
     async read({ signal, recoverAuth }) {
       assert.ok(signal instanceof AbortSignal);
       assert.equal(recoverAuth, false);
@@ -26,6 +26,7 @@ function setup(reads = [], acknowledgments = []) {
       if (next instanceof Error) throw next;
       return next;
     },
+    async postCo1(body, signal) { return this.postCwu(body, signal); },
     async postCwu(body, signal) {
       assert.ok(signal instanceof AbortSignal);
       posts.push(body);
@@ -164,4 +165,74 @@ test('old targets above 60 remain readable and can be lowered with no mode write
   assert.equal(await cwu.set('DHWTempCmd', 60), 'confirmed');
   assert.deepEqual(posts, [{ DHWTempCmd: '6000' }]);
   assert.equal(cwu.current().mode, 'Stop');
+});
+
+const room = { DevType:'SKZP-02S V2.10 2018-01-13', CH1Mode:'Active', CH1RoomMode:'Comfort',
+  CH1RoomTempCom:'2150', CH1RoomTempAct:'2133', CH1MixTempCmd:'3170', DevStatus:'MOD04803211000' };
+
+test('CO1 writes the room comfort setting only and accepts full readback without an echo', async () => {
+  const change = { CH1RoomTempCom: '2170' };
+  const { cwu: co1, prime, posts } = setup([sample(1, room), sample(3, {...room, ...change})], [], Co1);
+  prime(room);
+  assert.equal(co1.current().actual, 21.33);
+  assert.equal(co1.current().pump, true);
+  assert.equal(await co1.set('CH1RoomTempCom', 21.7), 'confirmed');
+  assert.equal(co1.current().target, 21.7);
+  assert.deepEqual(posts,[change]);
+});
+
+test('CO1 ignores both echoes and reconciles the first fresh full reading after one retry', async () => {
+  const { cwu: co1, prime, posts } = setup([
+    sample(1, room), {FrameType:'DataToSend'}, {FrameType:'DataSent'}, sample(3, room),
+    sample(4,{...room,CH1RoomTempCom:'2180'}),
+  ], [], Co1);
+  prime(room);
+  assert.equal(await co1.set('CH1RoomTempCom', 21.7), 'reconciled');
+  assert.equal(co1.current().target, 21.8);
+  assert.deepEqual(posts,[{CH1RoomTempCom:'2170'}, {CH1RoomTempCom:'2170'}]);
+});
+
+test('CO1 refuses writes outside Comfort mode, when stopped or missing a room sensor', async () => {
+  for (const data of [{CH1Mode:'Stop'},{CH1RoomMode:'Economy'},{CH1Mode:'Timer'},{CH1RoomTempAct:'30000'}]) {
+    const row={...room,...data};
+    const {cwu:co1,prime,posts}=setup([sample(1,row)],[],Co1);
+    prime(row);
+    assert.equal(await co1.set('CH1RoomTempCom', 22), 'unconfirmed');
+    for (const field of ['CH1MixTempCmd','CH1Mode','DHWMode','CH1RoomTempCmd']) {
+      assert.equal(await co1.set(field, 22), 'unconfirmed');
+    }
+    assert.deepEqual(posts,[]);
+  }
+  for(const value of [6.9,30.1,21.21, '22',NaN]) assert.equal(comfortCommand(value),undefined);
+  assert.equal(comfortCommand(30),'3000');
+});
+
+test('CO1 legacy transport allows one exact bounded field, disabled unless separately enabled', async () => {
+  const requests=[];
+  const request = async (url, options) => {
+    requests.push({url,...options});
+    return Response.json(url.endsWith('/login') ? { token: 'fixture' } : base);
+  };
+  const env = { TIMEL_EMAIL:'fixture@example.invalid', TIMEL_PASSWORD:'fixture' };
+  const blocked = new TimelClient(device,env,request,undefined,true,false);
+  await blocked.read();
+  await assert.rejects(blocked.postCo1({CH1RoomTempCom:'2100'}));
+  const client = new TimelClient(device,env,request,undefined,false,true);
+  await client.read();
+  for(const payload of [{CH1RoomTempCmd:'2100'},{CH1RoomTempCom:'3010'},{CH1RoomTempCom:'2191'},{CH1RoomTempCom:'0690'},
+      {CH1RoomTempCom:'2200',CH1Mode:'Stop'},{CH1RoomTempCom:2200},{C013:'2100'}]) {
+    await assert.rejects(client.postCo1(payload));
+  }
+  await assert.rejects(client.postCwu({DHWMode:'Stop'}));
+  assert.equal(requests.filter(r=>r.method==='POST').length,2);
+  assert.ok(await client.postCo1({CH1RoomTempCom:'2200'}));
+  assert.deepEqual(JSON.parse(requests.at(-1).body),{CH1RoomTempCom:'2200'});
+  assert.equal(requests.at(-1).url,`https://e.timel.pl/api/controllers/${device}/data`);
+});
+
+test('CWU accepts the dated Timel firmware format used on the actual controller', async () => {
+  const {cwu,prime,posts}=setup([sample(1,room),sample(3,{...room,DHWTempCmd:'4900'})]);
+  prime(room);
+  assert.equal(await cwu.set('DHWTempCmd',49),'confirmed');
+  assert.deepEqual(posts,[{DHWTempCmd:'4900'}]);
 });

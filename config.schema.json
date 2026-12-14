@@ -18,22 +18,30 @@
         "default": true
       },
       "co1Control": {
-        "title": "CO1 thermostat preview (read-only)",
+        "title": "CO1 room thermostat (experimental)",
         "type": "boolean",
         "default": false,
-        "description": "Shows the measured room temperature and comfort setting. Controller writes are blocked. Display range ends at 30 °C."
+        "description": "Enable control of the CO1 room comfort target up to 30 °C when CO1 is active in Comfort mode. Does not switch the circuit or change the supply temperature."
       },
       "cwuControl": {
-        "title": "Experimental CWU control",
+        "title": "CWU water heater (experimental)",
         "type": "boolean",
         "default": false,
-        "description": "Opt in to the test-only CWU HeaterCooler on a supported SKZP-02S V2.10. Preview only with a mocked Timel transport."
+        "description": "Enable On/Off and hot-water target control up to 60 °C on SKZP-02S V2.10. Does not change a controller schedule."
       },
       "credentialsFile": {
         "title": "Credentials file (optional)",
         "type": "string",
         "pattern": "^/",
         "description": "Absolute path to a service-owned Timel JSON credentials file with mode 0600 or stricter. Overrides the environment pair."
+      },
+      "fuelCorrectionFactor": {
+        "title": "Fuel correction factor",
+        "type": "number",
+        "default": 1,
+        "minimum": 0.01,
+        "maximum": 10,
+        "description": "Multiplier for displayed fuel readings only. Use 1 for unadjusted values, or e.g. 0.715 for a calibrated controller."
       }
     },
     "required": [

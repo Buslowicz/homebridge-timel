@@ -2,7 +2,7 @@
 
 const { constants } = require('node:fs');
 const { open } = require('node:fs/promises');
-const { targetCommand } = require('./cwu');
+const { targetCommand, comfortCommand, comfortField } = require('./cwu');
 const { isAbsolute } = require('node:path');
 
 const maxCredentialsBytes = 4096;
@@ -65,6 +65,11 @@ const fuelReadings = [
   ['Bu24hFuel', 'Fuel Used Last 24 Hours (kg)', 0, 10_000],
   ['BuTotalFuel', 'Total Fuel Used (kg)', 0, 100_000_000],
 ];
+const maxFuelCorrection = 10;
+const minFuelCorrection = 0.01;
+function validFuelCorrection(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= minFuelCorrection && value <= maxFuelCorrection;
+}
 function burnerStatus(frame) {
   // The public panel reads the mode and modulation from positions 1–3
   // and 4–6. Require the complete SKZP-02 status and a recognized mode.
@@ -183,13 +188,15 @@ class Readings {
 class TimelClient {
   #token;
   #cwuEnabled;
-  constructor(id, env = process.env, request = fetch, credentialsFile, cwuEnabled = false) {
+  #co1Enabled;
+  constructor(id, env = process.env, request = fetch, credentialsFile, cwuEnabled = false, co1Enabled = false) {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) throw Error('Invalid controller ID');
     this.id = id;
     this.env = env;
     this.request = request;
     this.credentialsFile = credentialsFile;
     this.#cwuEnabled = cwuEnabled === true;
+    this.#co1Enabled = co1Enabled === true;
   }
 
   async call(path, options, signal = AbortSignal.timeout(8000)) {
@@ -221,6 +228,18 @@ class TimelClient {
     if (!this.#cwuEnabled || !this.#token || keys.length !== 1 || !(validMode || validTarget)) {
       throw Error('CWU write unavailable');
     }
+    return this.#postControl(body, signal);
+  }
+
+  async postCo1(body, signal) {
+    if (!this.#co1Enabled || !this.#token || Object.keys(body).length !== 1 ||
+        typeof body[comfortField] !== 'string' || comfortCommand(Number(body[comfortField]) / 100) !== body[comfortField]) {
+      throw Error('CO1 write unavailable');
+    }
+    return this.#postControl(body, signal);
+  }
+
+  async #postControl(body, signal) {
     const res = await this.call('controllers/' + this.id + '/data', {
       method: 'POST', headers: { Authorization: 'Bearer ' + this.#token, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -250,4 +269,4 @@ class TimelClient {
   }
 }
 
-module.exports = { sensors, fuelReadings, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError };
+module.exports = { sensors, fuelReadings, validFuelCorrection, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError };

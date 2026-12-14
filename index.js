@@ -1,8 +1,7 @@
 'use strict';
 
-const { sensors, fuelReadings, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
-const { Cwu, minTarget, maxTarget, modes } = require('./cwu');
-const maxComfort = 30;
+const { sensors, fuelReadings, validFuelCorrection, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
+const { Cwu, Co1, minTarget, maxTarget, minComfort, maxComfort, comfortField, comfortCommand, modes } = require('./cwu');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 const contacts = [
@@ -16,12 +15,19 @@ class Platform {
   channels = [];
   delay = 30000;
   stopped = false;
+  writeInProgress = false;
+  writeRevision = 0;
 
   constructor(log, config, api) {
     Object.assign(this, { log, config, api });
     const cwuEnabled = config.cwuControl === true;
-    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile, cwuEnabled);
+    const co1Enabled = config.co1Control === true;
+    const correction = config.fuelCorrectionFactor;
+    this.fuelFactor = validFuelCorrection(correction) ? correction : 1;
+    if (correction !== undefined && !validFuelCorrection(correction)) log.warn?.('Invalid fuel correction factor; using 1.');
+    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile, cwuEnabled, co1Enabled);
     if (cwuEnabled) this.cwu = new Cwu(this.client, config.controllerId);
+    if (co1Enabled) this.co1 = new Co1(this.client, config.controllerId);
     api.on('didFinishLaunching', () => {
       this.configureSensors();
       this.refresh();
@@ -31,6 +37,7 @@ class Platform {
     api.on('shutdown', () => {
       this.stopped = true;
       this.cwu?.stop();
+      this.co1?.stop();
       clearInterval(this.timer);
       clearTimeout(this.next);
     });
@@ -57,7 +64,7 @@ class Platform {
       this.bindReading(field, temp, fault);
       if (field === 'BoilerTempAct') {
         service.setPrimaryService(true);
-        this.configureReadOnlyService(accessory, 'fuel-usage', 'Timel Fuel Usage', fuelReadings);
+        this.configureReadOnlyService(accessory, 'fuel-usage', 'Timel Fuel Usage', fuelReadings, undefined, this.fuelFactor);
         this.configureReadOnlyService(accessory, 'boiler-diagnostics', 'Timel Boiler Diagnostics',
           boilerDiagnostics, hap.Units.CELSIUS);
       } else if (field === 'DHWTempAct') {
@@ -114,7 +121,11 @@ class Platform {
         const reading = known();
         if (reading) return reading.mode === 'Stop' ? C.Active.INACTIVE : C.Active.ACTIVE;
       }],
-      [current, () => known()?.mode === 'Stop' ? C.CurrentHeaterCoolerState.INACTIVE : undefined],
+      [current, () => {
+        const reading = known();
+        if (reading?.mode === 'Stop') return C.CurrentHeaterCoolerState.INACTIVE;
+        if (reading?.pump !== undefined) return reading.pump ? C.CurrentHeaterCoolerState.HEATING : C.CurrentHeaterCoolerState.IDLE;
+      }],
       [threshold, () => {
         const target = this.cwu.current()?.target;
         if (Number.isInteger(target) && target <= maxTarget) return target;
@@ -130,9 +141,9 @@ class Platform {
     });
     active.onSet(value => {
       if (value !== C.Active.ACTIVE && value !== C.Active.INACTIVE) throw this.controlUnavailable();
-      return this.setCwu('DHWMode', value === C.Active.ACTIVE ? 'Still_On' : 'Stop');
+      return this.setControl(this.cwu, 'CWU', 'DHWMode', value === C.Active.ACTIVE ? 'Still_On' : 'Stop');
     });
-    threshold.onSet(value => this.setCwu('DHWTempCmd', value));
+    threshold.onSet(value => this.setControl(this.cwu, 'CWU', 'DHWTempCmd', value));
   }
 
   controlUnavailable() {
@@ -140,16 +151,29 @@ class Platform {
     return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   }
 
-  async setCwu(field, value) {
-    const outcome = await this.cwu.set(field, value);
-    this.refresh();
-    // HAP would cache the requested value after a successful SET. For a
-    // reconciled retry the authoritative value is available on GET instead.
-    if (outcome !== 'confirmed') {
-      this.log.warn?.(outcome === 'reconciled'
-        ? 'CWU retry reconciled. Read the current controller value.'
-        : 'CWU change unconfirmed.');
+  async setControl(control, label, field, value) {
+    if (this.writeInProgress) {
+      // A concurrent command is not queued or replayed after the first.
+      if (this.activeControl) this.activeControl.conflict = true;
       throw this.controlUnavailable();
+    }
+    this.writeInProgress = true;
+    this.activeControl = control;
+    this.writeRevision++;
+    try {
+      const outcome = await control.set(field, value);
+      this.refresh();
+      // HAP would cache the requested value after a successful SET. After a
+      // retry, the authoritative controller value is available via GET instead.
+      if (outcome !== 'confirmed') {
+        this.log.warn?.(outcome === 'reconciled'
+          ? label + ' retry reconciled. Read the current controller value.'
+          : label + ' change unconfirmed.');
+        throw this.controlUnavailable();
+      }
+    } finally {
+      this.activeControl = undefined;
+      this.writeInProgress = false;
     }
   }
 
@@ -157,7 +181,7 @@ class Platform {
     const { hap } = this.api;
     const S = hap.Service.Thermostat;
     const existing = S && accessory.getService(S);
-    if (this.config.co1Control !== true) {
+    if (!this.co1) {
       if (existing) {
         accessory.removeService(existing);
         temperature.setHiddenService(false);
@@ -173,7 +197,7 @@ class Platform {
     current.setProps({ minValue: -20, maxValue: 65, minStep: 0.01 });
     const target = service.getCharacteristic(C.TargetTemperature);
     target.value = null;
-    target.setProps({ minValue: 7, maxValue: maxComfort, minStep: 0.1 });
+    target.setProps({ minValue: minComfort, maxValue: maxComfort, minStep: 0.1 });
     const mode = service.getCharacteristic(C.TargetHeatingCoolingState);
     mode.updateValue(C.TargetHeatingCoolingState.HEAT);
     mode.setProps({ validValues: [C.TargetHeatingCoolingState.HEAT] });
@@ -187,23 +211,19 @@ class Platform {
       if (value !== C.TemperatureDisplayUnits.CELSIUS) throw this.controlUnavailable();
     });
     target.onSet(value => {
-      if (!Number.isFinite(value) || value < 7 || value > maxComfort) {
-        throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
-      }
-      // The web client selects CH1RoomTempCom when C013 is absent. Only an
-      // actual V2.10 write followed by authoritative readback can validate it.
-      this.log.warn?.('CO1 comfort writes are disabled pending Timel V2.10 readback verification.');
-      throw this.controlUnavailable();
+      if (!comfortCommand(value)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
+      return this.setControl(this.co1, 'CO1', comfortField, value);
     });
     for (const [characteristic, get] of [
-      [current, () => this.readings.get('CH1RoomTempAct', performance.now())],
+      [current, () => this.co1.current()?.actual],
       [target, () => {
-        const now = performance.now();
-        if (!this.co1Comfort || now - this.co1Comfort.received >= 180_000) return;
-        const value = this.readings.get('CH1RoomTempCom', now);
-        if (value !== undefined && value <= maxComfort && Math.round(value * 100) % 10 === 0) return value;
+        const state = this.co1.current();
+        if (state?.roomMode === 'Comfort' && state.circuit === 'Active' && comfortCommand(state.target)) return state.target;
       }],
-      [service.getCharacteristic(C.CurrentHeatingCoolingState), () => undefined],
+      [service.getCharacteristic(C.CurrentHeatingCoolingState), () => {
+        const state = this.co1.current();
+        if (state?.pump !== undefined) return state.pump ? C.CurrentHeatingCoolingState.HEAT : C.CurrentHeatingCoolingState.OFF;
+      }],
     ]) {
       characteristic.getDefaultValue = () => null;
       characteristic.value = null;
@@ -255,7 +275,7 @@ class Platform {
     }
   }
 
-  configureReadOnlyService(accessory, key, name, readings, defaultUnit) {
+  configureReadOnlyService(accessory, key, name, readings, defaultUnit, factor = 1) {
     const { hap } = this.api;
     const namespace = 'homebridge-timel/' + key;
     const serviceUuid = hap.uuid.generate(namespace);
@@ -271,16 +291,18 @@ class Platform {
         characteristic = new hap.Characteristic(label, uuid, {
           format: maxLen !== undefined ? hap.Formats.STRING : boolean ? hap.Formats.BOOL : hap.Formats.FLOAT,
           perms: [hap.Perms.PAIRED_READ, hap.Perms.NOTIFY],
-          ...(maxLen !== undefined ? { maxLen } : boolean ? {} : { minValue, maxValue, minStep: 1 / divisor }),
+          ...(maxLen !== undefined ? { maxLen } : boolean ? {} : { minValue, maxValue: maxValue * factor, minStep: 1 / divisor }),
           ...(!boolean && maxLen === undefined && unit !== undefined ? { unit } : {}),
         });
         service.addCharacteristic(characteristic);
       }
+      if (namespace.endsWith("/fuel-usage")) characteristic.setProps({ ...characteristic.props, maxValue: maxValue * factor });
       if (clearWhenUnavailable) {
         characteristic.getDefaultValue = () => null;
         characteristic.value = null;
       }
-      this.bindReading(field, characteristic, undefined, { clearWhenUnavailable });
+      this.bindReading(field, characteristic, undefined, { clearWhenUnavailable,
+        ...(factor !== 1 ? { map: value => Math.round(value * factor * 100) / 100 } : {}) });
     }
   }
 
@@ -317,15 +339,14 @@ class Platform {
 
   async poll() {
     try {
-      const revision = this.cwu?.busy ? undefined : this.cwu?.revision;
+      const revision = this.writeInProgress ? undefined : this.writeRevision;
       const frame = await this.client.read();
       if (this.stopped) return;
       const now = performance.now();
-      this.readings.accept(frame, now);
-      if (this.cwu && !this.cwu.busy && revision === this.cwu.revision) this.cwu.observe(frame);
-      if (frame?.FrameType === 'SkzpData') {
-        this.co1Comfort = frame.CH1Mode === 'Active' && frame.CH1RoomMode === 'Comfort'
-          ? { received: now } : undefined;
+      if (!this.writeInProgress && revision === this.writeRevision) {
+        this.readings.accept(frame, now);
+        this.cwu?.observe(frame);
+        this.co1?.observe(frame);
       }
       this.delay = 30000;
     } catch (error) {
