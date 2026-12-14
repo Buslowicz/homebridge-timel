@@ -147,6 +147,18 @@ test('a second 401 stops the poll and other errors do not reauthenticate', async
   assert.throws(() => new TimelClient('../settings'));
 });
 
+test('CO2 only reports fresh room readings and rejects the absent-sensor sentinel',()=>{
+  const readings = new Readings();
+  readings.accept({FrameType:'SkzpData',C108:'1844',CH1RoomTempAct:'2100'},0);
+  assert.equal(readings.get('CH2RoomTempAct',1),18.44);
+  assert.equal(readings.get('CH1RoomTempAct',1),21);
+  readings.accept({FrameType:'SkzpData',C108:'30000'},2);
+  assert.equal(readings.get('CH2RoomTempAct',3),undefined);
+  readings.accept({FrameType:'SkzpData',CH2RoomTempAct:'2070'},4);
+  assert.equal(readings.get('CH2RoomTempAct',5),20.7);
+  assert.equal(readings.get('CH2RoomTempAct',180004),undefined);
+});
+
 test('dynamic platform restores stable read-only sensors and removes disabled outdoor accessory', () => {
   let Platform;
   require('./index')({ registerPlatform(plugin, alias, klass) {
@@ -157,6 +169,7 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   const added = [], removed = [];
   class Characteristic {
     static CurrentTemperature = 'CurrentTemperature';
+    static Name = 'Name';
     static StatusFault = 'StatusFault';
     static ContactSensorState = class {
       static CONTACT_DETECTED = 0;
@@ -379,6 +392,20 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   assert.equal(adjusted.readings.get('BuTotalFuel',performance.now()),1000);
   assert.equal(supply.get(),36.62);
   assert.equal(new Platform({}, {controllerId:'abc',fuelCorrectionFactor:'0.715'}, api).fuelFactor,1);
+  const named = new Platform({}, {controllerId:'abc',outdoor:false, cwuName:'  Ciepła woda  ', co1Name:'Dół'}, api);
+  for (const accessory of added.filter(a => a !== outdoor)) named.configureAccessory(accessory);
+  named.configureSensors();
+  assert.equal(hotWater.displayName,'Ciepła woda');
+  assert.equal(co1.displayName,'Dół');
+  assert.equal(hotWater.getService(Service.TemperatureSensor).getCharacteristic(Characteristic.Name).value,'Ciepła woda');
+  assert.equal(hotWater.UUID,'homebridge-timel-readonly/abc/DHWTempAct');
+  assert.equal(co1.UUID,'homebridge-timel-readonly/abc/CH1RoomTempAct');
+  const reset = new Platform({}, {controllerId:'abc',outdoor:false}, api);
+  for (const accessory of added.filter(a => a !== outdoor)) reset.configureAccessory(accessory);
+  reset.configureSensors();
+  assert.equal(hotWater.displayName,'CWU');
+  assert.equal(co1.displayName,'CO1');
+
 });
 
 test('credential file overrides environment and sends secrets only to HTTPS login', async t => {

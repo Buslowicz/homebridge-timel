@@ -7,6 +7,7 @@ const maxTarget = 60;
 const minComfort = 7;
 const maxComfort = 30;
 const comfortField = 'CH1RoomTempCom';
+const co2ComfortField = 'C113';
 const defaultCwuRange = Object.freeze({ min: minTarget, max: maxTarget });
 const defaultCo1Range = Object.freeze({ min: minComfort, max: maxComfort });
 const cwuBounds = Object.freeze({ min: 20, max: 85 });
@@ -28,6 +29,7 @@ function temperatureRanges(config = {}, warn) {
   return {
     cwu: normalizeRange(config,'cwu',defaultCwuRange,cwuBounds,1,warn),
     co1: normalizeRange(config,'co1',defaultCo1Range,co1Bounds,10,warn),
+    co2: normalizeRange(config,'co2',defaultCo1Range,co1Bounds,10,warn),
   };
 }
 const cwuProfile = {
@@ -51,6 +53,12 @@ const co1Profile = {
   expected: (baseline, _field, value) => ({ ...baseline, target: value }),
   allowed: () => true,
   send: (client, body, signal) => client.postCo1(body, signal),
+};
+const co2Profile = {
+  ...co1Profile,
+  command: (field, value, range) => field === co2ComfortField && comfortCommand(value, range)
+    ? { [co2ComfortField]: comfortCommand(value, range) } : undefined,
+  send: (client, body, signal) => client.postCo2(body, signal),
 };
 const controllerReadMax = cwuBounds.max;
 const maxAge = 45_000;
@@ -76,6 +84,20 @@ function parseFrame(frame, device, profile) {
   // Leave status unknown if the shape differs from the SKZP-02S frame.
   const status = typeof frame.DevStatus === 'string' && /^[A-Z]{3}\d{6}[01]{5}$/.test(frame.DevStatus)
     ? frame.DevStatus : undefined;
+  if (profile === co2Profile) {
+    // The Timel panel writes C113 for CO2. Do not guess a writable legacy alias.
+    if (!number(frame[co2ComfortField], minComfort * 100, 5000)) return;
+    const raw = frame.C108 ?? frame.CH2RoomTempAct;
+    const actual = typeof raw === 'string' && /^-?\d{1,5}$/.test(raw) && Number(raw) >= -2000 && Number(raw) <= 6500
+      ? Number(raw) / 100 : undefined;
+    const circuit = (frame.C112 != null || frame.CH2Mode != null) &&
+      (frame.C112 == null || ['1','Active'].includes(String(frame.C112))) &&
+      (frame.CH2Mode == null || frame.CH2Mode === 'Active') ? 'Active' : 'Other';
+    const roomMode = ['2','Comfort'].includes(String(frame.C116)) &&
+      (frame.CH2RoomMode == null || frame.CH2RoomMode === 'Comfort') ? 'Comfort' : 'Other';
+    return { ...moment, actual, target: Number(frame[co2ComfortField]) / 100, roomMode, circuit,
+      pump: status ? status[11] === '1' : undefined };
+  }
   if (profile === co1Profile) {
     // The official web UI chooses the legacy alias only when C013 is absent.
     if (frame.C013 != null || !number(frame.CH1RoomTempCom, minComfort * 100, 5000) ||
@@ -233,4 +255,8 @@ class Co1 extends VerifiedControl {
   constructor(client, device, options) { super(client, device, co1Profile, options?.range ?? defaultCo1Range, options); }
 }
 
-module.exports = { Cwu, Co1, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges };
+class Co2 extends VerifiedControl {
+  constructor(client, device, options) { super(client, device, co2Profile, options?.range ?? defaultCo1Range, options); }
+}
+
+module.exports = { Cwu, Co1, Co2, co2ComfortField, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges };
