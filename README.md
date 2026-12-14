@@ -102,7 +102,7 @@ after three minutes without a valid update for that field.
 ### Boiler status indicators
 
 **Kocioł grzeje** reports the controller's active burner modes (MOD or PRA)
-and stopped modes (STO or OFF). Other modes are unavailable. It does not
+and standby or stopped modes (CZU, STO or OFF). Other modes are unavailable. It does not
 measure a flame or heat output. **Alarm kotła** reports alarms recognized by
 the official Timel panel. A status containing only zeroes and the unclassified
 marker L has no panel-recognized alarm. Missing, malformed or unknown codes
@@ -115,7 +115,7 @@ safety alerts.
 Open **Home → Security** in Apple Home to find **Kocioł grzeje** and
 **Alarm kotła** as separate contact sensors. Open means the confirmed burner
 mode is active or a panel-recognized alarm is present, respectively. Closed
-means the corresponding field confirms a stop or no recognized alarm.
+means the corresponding field confirms standby, a stop or no recognized alarm.
 If a reading is missing, unknown, or stale, the bridge reports it as
 unavailable. The controller itself remains the source for safety alerts.
 
