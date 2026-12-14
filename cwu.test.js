@@ -89,11 +89,11 @@ test('one settled old full reading allows one resend and next full reading is au
   assert.deepEqual(posts, [{ DHWTempCmd: '4900' }, { DHWTempCmd: '4900' }]);
 });
 
-test('no second POST for timeout, invalid data, duplicate, restart or an unrelated change', async () => {
+test('no second POST for timeout, invalid data, duplicates alone, restart or an unrelated change', async () => {
   const original = sample(1);
   for (const [reads, acknowledgment] of [
     [[sample(3)], new Error('timeout')], [[sample(3)], false],
-    [[sample(1), sample(3)], true], [[sample(3, { BoilerTempAct: undefined }), sample(4)], true],
+    [[sample(1), sample(1)], true], [[sample(3, { BoilerTempAct: undefined }), sample(4)], true],
     [[sample(3, {}, 20, 1)], true], [[sample(3, { DHWTempCmd: '5000' })], true],
     [[new Error('offline')], true],
   ]) {
@@ -110,7 +110,7 @@ test('schedule, unsupported firmware, invalid target and missing precondition bl
   prime(changes);
   assert.equal(await cwu.set('DHWMode', 'Stop'), 'unconfirmed');
   assert.equal(await cwu.set('DHWTempCmd', 51), 'unconfirmed');
-  for (const input of [19, 61, 86, 47.5, '48', NaN]) assert.equal(targetCommand(input), undefined);
+  for (const input of [19, 61, 86, 47.501, '48', NaN]) assert.equal(targetCommand(input), undefined);
   assert.equal(targetCommand(20), '2000');
   assert.equal(targetCommand(60), '6000');
   assert.deepEqual(posts, []);
@@ -275,4 +275,23 @@ test('both controls and their API transports enforce configured limits while raw
   await assert.rejects(client.postCo1({CH1RoomTempCom:'3210'}));
   assert.equal(await client.postCwu({DHWTempCmd:'6500'}),true);
   assert.equal(await client.postCo1({CH1RoomTempCom:'3200'}),true);
+});
+
+test('CWU accepts decimal setpoints as Timel hundredths and waits through duplicate reads for the one permitted retry', async () => {
+  const change={DHWTempCmd:'4850'};
+  const {cwu,prime,posts}=setup([
+    sample(1),sample(1),{FrameType:'DataToSend'},sample(3),{FrameType:'DataSent'},sample(5,change)
+  ]);
+  prime();
+  assert.equal(targetCommand(48.5),'4850');
+  assert.equal(await cwu.set('DHWTempCmd',48.5),'reconciled');
+  assert.equal(cwu.current().target,48.5);
+  assert.deepEqual(posts,[change,change]);
+});
+
+test('CWU confirms the requested field without resending when the other field changes on the controller', async () => {
+  const {cwu,prime,posts}=setup([sample(1),sample(3,{DHWTempCmd:'4950',DHWMode:'Still_On'})]);
+  prime();
+  assert.equal(await cwu.set('DHWTempCmd',49.5),'confirmed');
+  assert.deepEqual(posts,[{DHWTempCmd:'4950'}]);
 });

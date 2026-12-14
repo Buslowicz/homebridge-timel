@@ -132,7 +132,7 @@ switches independently in Homebridge settings. Accessory UUIDs are retained
 and starting or updating the plugin sends no controller commands.
 
 - **CWU** (`cwuControl`): HeaterCooler, on/off and hot-water setpoint (default range 20–60 °C,
-  whole degrees). On selects Timel's `Still_On` mode and Off selects `Stop`.
+  decimal setpoints). On selects Timel's `Still_On` mode and Off selects `Stop`.
   The plugin does not override an existing Timel timer mode or enable a
   previously configured setpoint outside the chosen range.
 - **Podłogówka** (`co1Control`): thermostat for the **room comfort
@@ -157,7 +157,10 @@ responses, not by writing to live hardware. A write requires fresh
 `SkzpData` from the supported controller. The plugin ignores `DataToSend`
 and `DataSent` and only retries once, when an acknowledged write is followed
 by a fresh full reading showing the exact old setting. After the retry it
-shows the controller's actual reading, never an optimistic value. Conflicting
+shows the controller's actual reading, never an optimistic value. For CWU the
+bridge returns the confirmed value to HomeKit and sends a fresh state event
+after Apple's write response. If CWU readback does not arrive in time, it
+continues checking briefly without sending extra commands. Conflicting
 commands, ambiguous writes, and stale readings don't authorize a repeat.
 Current heating status follows the controller's pump outputs, not a sensor
 measurement of delivered heat. Existing diagnostic values remain read-only
