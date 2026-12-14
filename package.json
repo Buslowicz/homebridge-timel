@@ -1,7 +1,7 @@
 {
   "name": "@buslowicz/homebridge-timel",
-  "version": "0.1.1",
-  "description": "Read-only Timel SKZP-02S temperature sensors",
+  "version": "0.1.11",
+  "description": "Timel SKZP-02S temperature sensors, fuel monitoring and optional controls",
   "main": "index.js",
   "keywords": [
     "homebridge-plugin"
@@ -11,12 +11,14 @@
     "homebridge": "^2.0.0"
   },
   "scripts": {
-    "test": "node --test test.js",
-    "build": "node --check index.js && node --check telemetry.js && npm pack --offline --ignore-scripts"
+    "test": "node --test test.js cwu.test.js",
+    "build": "node --check index.js && node --check telemetry.js && node --check cwu.js && npm pack --offline --ignore-scripts"
   },
   "files": [
     "index.js",
     "telemetry.js",
+    "cwu.js",
+    "cwu.test.js",
     "config.schema.json",
     "test.js",
     "README.md"

@@ -4,7 +4,7 @@ root=$(pwd)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$root/release"
-cp index.js telemetry.js config.schema.json "$stage/"
+cp index.js telemetry.js cwu.js config.schema.json "$stage/"
 node - "$stage/package.json" <<'JS'
 const fs = require('node:fs');
 const {name,version,repository,publishConfig,description,main,keywords,engines,license} = require('./package.json');
@@ -16,7 +16,7 @@ name=$(node -p "require('./package.json').name")
 version=$(node -p "require('./package.json').version")
 archive="buslowicz-homebridge-timel-$version.tgz"
 cd "$root/release"
-diff -u <(printf '%s\n' package/config.schema.json package/index.js package/package.json package/telemetry.js) <(tar -tzf "$archive" | LC_ALL=C sort)
+diff -u <(printf '%s\n' package/config.schema.json package/cwu.js package/index.js package/package.json package/telemetry.js) <(tar -tzf "$archive" | LC_ALL=C sort)
 sha256sum "$archive" > SHA256SUMS
 sha256sum -c SHA256SUMS
 npm install --offline --ignore-scripts --no-audit --no-fund --prefix "$stage/install" "./$archive"

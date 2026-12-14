@@ -1,0 +1,205 @@
+'use strict';
+
+const { setTimeout: sleep } = require('node:timers/promises');
+
+const minTarget = 20;
+const maxTarget = 60;
+const minComfort = 7;
+const maxComfort = 30;
+const comfortField = 'CH1RoomTempCom';
+const cwuProfile = {
+  same: (a, b) => a.mode === b.mode && a.target === b.target,
+  canWrite: ({ mode }) => modes.has(mode),
+  command(field, value) {
+    if (field === 'DHWMode' && modes.has(value)) return { DHWMode: value };
+    if (field === 'DHWTempCmd' && targetCommand(value)) return { DHWTempCmd: targetCommand(value) };
+  },
+  expected: (baseline, field, value) => ({ ...baseline, [field === 'DHWMode' ? 'mode' : 'target']: value }),
+  allowed: (baseline, field, value) => !(field === 'DHWMode' && value === 'Still_On' && baseline.target > maxTarget),
+  send: (client, body, signal) => client.postCwu(body, signal),
+};
+const co1Profile = {
+  same: (a, b) => a.roomMode === b.roomMode && a.circuit === b.circuit && a.target === b.target,
+  canWrite: ({ roomMode, circuit, actual }) => circuit === 'Active' && roomMode === 'Comfort' && actual !== undefined,
+  command: (field, value) => field === comfortField && comfortCommand(value) ? { [comfortField]: comfortCommand(value) } : undefined,
+  expected: (baseline, _field, value) => ({ ...baseline, target: value }),
+  allowed: () => true,
+  send: (client, body, signal) => client.postCo1(body, signal),
+};
+const controllerReadMax = 85;
+const maxAge = 45_000;
+const modes = new Set(['Stop', 'Still_On']);
+
+
+function targetCommand(value) {
+  if (Number.isInteger(value) && value >= minTarget && value <= maxTarget) return String(value * 100);
+}
+
+function comfortCommand(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < minComfort || value > maxComfort) return;
+  const tenths = Math.round(value * 10);
+  if (Math.abs(tenths - value * 10) < 1e-8) return String(tenths * 10);
+}
+
+function parseFrame(frame, device, profile) {
+  if (frame?.FrameType !== 'SkzpData' || frame.DevId !== device ||
+      typeof frame.DevType !== 'string' || !/^SKZP-02S[ _-]+V?2\.10(?:[ _-]+\d{4}-\d{2}-\d{2})?$/i.test(frame.DevType.trim())) return;
+  const time = typeof frame.TimeStamp === 'string' &&
+    /^([01]\d|2[0-3])-([0-5]\d)-([0-5]\d)$/.exec(frame.TimeStamp);
+  const uptime = typeof frame.UpTime === 'string' &&
+    /^(\d{1,5})d([01]?\d|2[0-3])h([0-5]?\d)m([0-5]?\d)s$/.exec(frame.UpTime);
+  const number = (raw, min, max) => typeof raw === 'string' && /^\d{1,5}$/.test(raw) &&
+    Number(raw) >= min && Number(raw) <= max;
+  if (!time || !uptime) return;
+  const seconds = ([, h, m, s]) => Number(h) * 3600 + Number(m) * 60 + Number(s);
+  const moment = { clock: seconds(time), uptime: Number(uptime[1]) * 86400 + seconds(uptime.slice(1)) };
+  // Legacy status packs actuator outputs after the two three-digit percentages.
+  // Leave status unknown if the shape differs from the SKZP-02S frame.
+  const status = typeof frame.DevStatus === 'string' && /^[A-Z]{3}\d{6}[01]{5}$/.test(frame.DevStatus)
+    ? frame.DevStatus : undefined;
+  if (profile === co1Profile) {
+    // The official web UI chooses the legacy alias only when C013 is absent.
+    if (frame.C013 != null || !number(frame.CH1RoomTempCom, minComfort * 100, 5000) ||
+        typeof frame.CH1Mode !== 'string' || typeof frame.CH1RoomMode !== 'string') return;
+    const raw = frame.CH1RoomTempAct;
+    const actual = typeof raw === 'string' && /^-?\d{1,5}$/.test(raw) && Number(raw) >= -2000 && Number(raw) <= 6500
+      ? Number(raw) / 100 : undefined;
+    return { ...moment, actual, target: Number(frame.CH1RoomTempCom) / 100,
+      roomMode: frame.CH1RoomMode, circuit: frame.CH1Mode, pump: status ? status[10] === "1" : undefined };
+  }
+  if (typeof frame.DHWMode !== 'string' || !/^[A-Za-z_0-9]{1,24}$/.test(frame.DHWMode) ||
+      !number(frame.DHWTempCmd, minTarget * 100, controllerReadMax * 100) ||
+      !number(frame.DHWTempAct, 0, 10000) || !number(frame.BoilerTempAct, 0, 10000)) return;
+  return { ...moment, actual: Number(frame.DHWTempAct) / 100, target: Number(frame.DHWTempCmd) / 100, mode: frame.DHWMode, pump: status ? status[12] === "1" : undefined };
+}
+
+// CWU continuity uses device-relative seconds and a local monotonic clock.
+// A seed is never authoritative. Midnight wraps the clock, never the uptime.
+class VerifiedControl {
+  anchor;
+  verified;
+  busy = false;
+  revision = 0;
+  conflict = false;
+
+  constructor(client, device, profile, { now = () => performance.now(), wait = sleep,
+    settleMs = 1600, timeoutMs = 7500 } = {}) {
+    Object.assign(this, { client, device, profile, now, wait, settleMs, timeoutMs });
+    this.shutdown = new AbortController();
+  }
+
+  stop() { this.shutdown.abort(); }
+
+  observe(frame) {
+    if (frame?.FrameType === 'DataToSend' || frame?.FrameType === 'DataSent') return 'echo';
+    const parsed = parseFrame(frame, this.device, this.profile);
+    if (!parsed) {
+      this.verified = undefined;
+      return 'invalid';
+    }
+    const next = { ...parsed, received: this.now() };
+    const old = this.anchor;
+    if (!old || next.received - old.received >= maxAge) {
+      this.anchor = next;
+      this.verified = undefined;
+      return 'seed';
+    }
+    const elapsed = next.uptime - old.uptime;
+    const clock = (next.clock - old.clock + 86400) % 86400;
+    const local = (next.received - old.received) / 1000;
+    if (elapsed === 0 && clock === 0 && this.profile.same(next, old) && next.actual === old.actual) return 'duplicate';
+    if (elapsed <= 0 || Math.abs(clock - elapsed) > 2 || Math.abs(local - elapsed) > 4) {
+      this.anchor = elapsed < 0 && next.uptime < local + 4 ? next : undefined;
+      this.verified = undefined;
+      return 'discontinuity';
+    }
+    this.anchor = this.verified = next;
+    return 'fresh';
+  }
+
+  current() {
+    if (this.verified && this.now() - this.verified.received < maxAge) return this.verified;
+  }
+
+  async set(field, value) {
+    if (this.busy) {
+      this.conflict = true;
+      return 'unconfirmed';
+    }
+    const body = this.profile.command(field, value);
+    if (!body || !this.current() || this.shutdown.signal.aborted) return 'unconfirmed';
+    this.busy = true;
+    this.revision++;
+    this.conflict = false;
+    const started = this.now();
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.timeoutMs)]);
+    const read = async () => this.observe(await this.client.read({ signal, recoverAuth: false }));
+    const pause = async ms => this.wait(ms, undefined, { signal });
+    let issuedAt;
+    let issuedAgainst;
+    const post = async () => {
+      issuedAt = this.now();
+      issuedAgainst = this.current();
+      try { return await this.profile.send(this.client, body, signal) === true; } catch { return false; }
+    };
+    try {
+      const preflight = await read();
+      const baseline = this.current();
+      if (!baseline || !this.profile.canWrite(baseline) || this.conflict || signal.aborted ||
+          (preflight !== 'fresh' && !(preflight === 'duplicate' && this.now() - baseline.received <= 5000))) {
+        return 'unconfirmed';
+      }
+      const expected = this.profile.expected(baseline, field, value);
+      if (this.profile.same(expected, baseline)) return 'confirmed';
+      // A pre-existing out-of-range setpoint is kept as telemetry. Never
+      // turn that stored setpoint on as a side effect of enabling CWU.
+      if (!this.profile.allowed(baseline, field, value)) return 'unconfirmed';
+      let eligible = await post();
+      let retried = false;
+      await pause(this.settleMs);
+      for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
+        const result = await read();
+        if (result === 'discontinuity' || result === 'seed') return 'unconfirmed';
+        if (result === 'fresh') {
+          const actual = this.current();
+          // A relative uptime must advance far enough to locate the
+          // sample after this send even with the clock offset.
+          const afterSend = actual.uptime - issuedAgainst.uptime >
+            Math.floor((issuedAt - issuedAgainst.received) / 1000);
+          if (!afterSend) {
+            eligible = false;
+            await pause(400);
+            continue;
+          }
+          if (retried) return 'reconciled';
+          if (this.profile.same(actual, expected)) return 'confirmed';
+          if (!this.profile.same(actual, baseline) || !eligible || this.conflict || signal.aborted) {
+            return 'unconfirmed';
+          }
+          if (this.now() - started + this.settleMs + 750 >= this.timeoutMs) return 'unconfirmed';
+          retried = true;
+          await post();
+          await pause(this.settleMs);
+          continue;
+        }
+        if (result !== 'echo') eligible = false;
+        await pause(400);
+      }
+      return 'unconfirmed';
+    } catch {
+      return 'unconfirmed';
+    } finally {
+      this.busy = false;
+    }
+  }
+}
+
+class Cwu extends VerifiedControl {
+  constructor(client, device, options) { super(client, device, cwuProfile, options); }
+}
+
+class Co1 extends VerifiedControl {
+  constructor(client, device, options) { super(client, device, co1Profile, options); }
+}
+
+module.exports = { Cwu, Co1, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand };

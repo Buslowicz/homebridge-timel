@@ -362,6 +362,15 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   restarted.readings.accept({ ...frame, Bu24hFuel: '345', CH1MixValueAct: '0' }, performance.now());
   assert.equal(daily.get(), 3.45);
   assert.equal(opening.get(), 0);
+  const adjusted = new Platform({}, {controllerId:'abc',fuelCorrectionFactor:0.715}, api);
+  for (const accessory of added) adjusted.configureAccessory(accessory);
+  adjusted.configureSensors();
+  adjusted.readings.accept({ ...frame, Bu24hFuel:'10000', BuTotalFuel:'100000' }, performance.now());
+  assert.equal(daily.get(),71.5);
+  assert.equal(total.get(),715);
+  assert.equal(adjusted.readings.get('BuTotalFuel',performance.now()),1000);
+  assert.equal(supply.get(),36.62);
+  assert.equal(new Platform({}, {controllerId:'abc',fuelCorrectionFactor:'0.715'}, api).fuelFactor,1);
 });
 
 test('credential file overrides environment and sends secrets only to HTTPS login', async t => {
