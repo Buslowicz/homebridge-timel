@@ -33,6 +33,7 @@ function temperatureRanges(config = {}, warn) {
 const cwuProfile = {
   same: (a, b) => a.mode === b.mode && a.target === b.target,
   canWrite: ({ mode }) => modes.has(mode),
+  matches: (actual, expected, field) => field === 'DHWMode' ? actual.mode === expected.mode : actual.target === expected.target,
   command(field, value, range) {
     if (field === 'DHWMode' && modes.has(value)) return { DHWMode: value };
     if (field === 'DHWTempCmd' && targetCommand(value, range)) return { DHWTempCmd: targetCommand(value, range) };
@@ -44,6 +45,7 @@ const cwuProfile = {
 };
 const co1Profile = {
   same: (a, b) => a.roomMode === b.roomMode && a.circuit === b.circuit && a.target === b.target,
+  matches: (actual, expected) => actual.circuit === expected.circuit && actual.roomMode === expected.roomMode && actual.target === expected.target,
   canWrite: ({ roomMode, circuit, actual }) => circuit === 'Active' && roomMode === 'Comfort' && actual !== undefined,
   command: (field, value, range) => field === comfortField && comfortCommand(value, range) ? { [comfortField]: comfortCommand(value, range) } : undefined,
   expected: (baseline, _field, value) => ({ ...baseline, target: value }),
@@ -55,7 +57,7 @@ const maxAge = 45_000;
 const modes = new Set(['Stop', 'Still_On']);
 
 
-function targetCommand(value, range = defaultCwuRange) { return encodeTarget(value, range, 1); }
+function targetCommand(value, range = defaultCwuRange) { return encodeTarget(value, range, 100); }
 function comfortCommand(value, range = defaultCo1Range) { return encodeTarget(value, range, 10); }
 
 function parseFrame(frame, device, profile) {
@@ -98,9 +100,10 @@ class VerifiedControl {
   busy = false;
   revision = 0;
   conflict = false;
+  reason;
 
   constructor(client, device, profile, range, { now = () => performance.now(), wait = sleep,
-    settleMs = 1600, timeoutMs = 7500 } = {}) {
+    settleMs = 1600, timeoutMs = (profile === cwuProfile ? 8500 : 7500) } = {}) {
     Object.assign(this, { client, device, profile, range, now, wait, settleMs, timeoutMs });
     this.shutdown = new AbortController();
   }
@@ -139,12 +142,18 @@ class VerifiedControl {
   }
 
   async set(field, value) {
+    const unconfirmed = reason => {
+      this.reason = reason;
+      return 'unconfirmed';
+    };
     if (this.busy) {
       this.conflict = true;
-      return 'unconfirmed';
+      return unconfirmed('another command is in progress');
     }
+    this.reason = undefined;
     const body = this.profile.command(field, value, this.range);
-    if (!body || !this.current() || this.shutdown.signal.aborted) return 'unconfirmed';
+    if (!body) return unconfirmed('setpoint is outside the configured range or unsupported');
+    if (!this.current() || this.shutdown.signal.aborted) return unconfirmed('no verified controller reading');
     this.busy = true;
     this.revision++;
     this.conflict = false;
@@ -154,6 +163,7 @@ class VerifiedControl {
     const pause = async ms => this.wait(ms, undefined, { signal });
     let issuedAt;
     let issuedAgainst;
+    let acknowledged = false;
     const post = async () => {
       issuedAt = this.now();
       issuedAgainst = this.current();
@@ -163,20 +173,20 @@ class VerifiedControl {
       const preflight = await read();
       const baseline = this.current();
       if (!baseline || !this.profile.canWrite(baseline) || this.conflict || signal.aborted ||
-          (preflight !== 'fresh' && !(preflight === 'duplicate' && this.now() - baseline.received <= 5000))) {
-        return 'unconfirmed';
+          (preflight !== 'fresh' && !(preflight === 'duplicate' && this.now() - baseline.received <= (this.profile === cwuProfile ? 12000 : 5000)))) {
+        return unconfirmed('preflight did not confirm a recent reading and supported mode');
       }
       const expected = this.profile.expected(baseline, field, value);
       if (this.profile.same(expected, baseline)) return 'confirmed';
       // A pre-existing out-of-range setpoint is kept as telemetry. Never
       // turn that stored setpoint on as a side effect of enabling CWU.
-      if (!this.profile.allowed(baseline, field, value, this.range)) return 'unconfirmed';
-      let eligible = await post();
+      if (!this.profile.allowed(baseline, field, value, this.range)) return unconfirmed('stored setpoint is outside the configured range');
+      let eligible = acknowledged = await post();
       let retried = false;
       await pause(this.settleMs);
-      for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
+      for (let attempt = 0; attempt < 20 && !signal.aborted && this.now() - started < this.timeoutMs; attempt++) {
         const result = await read();
-        if (result === 'discontinuity' || result === 'seed') return 'unconfirmed';
+        if (result === 'discontinuity' || result === 'seed') return unconfirmed('controller timestamps lost continuity');
         if (result === 'fresh') {
           const actual = this.current();
           // A relative uptime must advance far enough to locate the
@@ -184,27 +194,31 @@ class VerifiedControl {
           const afterSend = actual.uptime - issuedAgainst.uptime >
             Math.floor((issuedAt - issuedAgainst.received) / 1000);
           if (!afterSend) {
-            eligible = false;
             await pause(400);
             continue;
           }
           if (retried) return 'reconciled';
-          if (this.profile.same(actual, expected)) return 'confirmed';
-          if (!this.profile.same(actual, baseline) || !eligible || this.conflict || signal.aborted) {
-            return 'unconfirmed';
+          if (this.profile.matches(actual, expected, field)) return 'confirmed';
+          if (!this.profile.same(actual, baseline)) return unconfirmed('controller reported a different setting');
+          if (!eligible || this.conflict || signal.aborted) return unconfirmed('safe retry not authorized by the readback');
+          if (this.now() - issuedAt < this.settleMs) {
+            await pause(400);
+            continue;
           }
-          if (this.now() - started + this.settleMs + 750 >= this.timeoutMs) return 'unconfirmed';
+          if (this.now() - started + this.settleMs + 750 >= this.timeoutMs) return unconfirmed('not enough time for a verified retry');
           retried = true;
           await post();
           await pause(this.settleMs);
           continue;
         }
-        if (result !== 'echo') eligible = false;
+        // A duplicate cannot authorize a retry or confirm a write. It can
+        // precede the next genuinely fresh frame, so wait for that frame.
+        if (result !== 'echo' && (result !== 'duplicate' || this.profile !== cwuProfile)) eligible = false;
         await pause(400);
       }
-      return 'unconfirmed';
+      return unconfirmed(acknowledged ? 'no fresh confirming controller frame' : 'Timel did not acknowledge the command');
     } catch {
-      return 'unconfirmed';
+      return unconfirmed('readback unavailable');
     } finally {
       this.busy = false;
     }

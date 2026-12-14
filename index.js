@@ -17,6 +17,8 @@ class Platform {
   stopped = false;
   writeInProgress = false;
   writeRevision = 0;
+  polling = false;
+  cwuReadbackUntil = 0;
 
   constructor(log, config, api) {
     Object.assign(this, { log, config, api });
@@ -33,6 +35,8 @@ class Platform {
       this.configureSensors();
       this.refresh();
       this.timer = setInterval(() => this.refresh(), 1000);
+      // Establish fresh CWU continuity soon after restart, without writes.
+      if (this.cwu) this.cwuReadbackUntil = performance.now() + 12000;
       void this.poll();
     });
     api.on('shutdown', () => {
@@ -41,6 +45,7 @@ class Platform {
       this.co1?.stop();
       clearInterval(this.timer);
       clearTimeout(this.next);
+      clearTimeout(this.cwuNotifyTimer);
     });
   }
 
@@ -111,7 +116,10 @@ class Platform {
     targetMode.setProps({ validValues: [C.TargetHeaterCoolerState.HEAT] });
     const threshold = service.getCharacteristic(C.HeatingThresholdTemperature);
     threshold.value = null;
-    threshold.setProps({ minValue: this.ranges.cwu.min, maxValue: this.ranges.cwu.max, minStep: 1 });
+    threshold.setProps({ minValue: this.ranges.cwu.min, maxValue: this.ranges.cwu.max, minStep: 0.1 });
+    for (const writable of [active, threshold]) {
+      writable.setProps({ perms: [...new Set([...writable.props.perms, hap.Perms.WRITE_RESPONSE])] });
+    }
     const known = () => {
       const reading = this.cwu.current();
       if (modes.has(reading?.mode)) return reading;
@@ -140,13 +148,14 @@ class Platform {
     targetMode.onSet(value => {
       if (value !== C.TargetHeaterCoolerState.HEAT) throw this.controlUnavailable();
     });
+    this.cwuCharacteristics = { active, current, threshold };
     active.onSet(value => {
       if (value !== C.Active.ACTIVE && value !== C.Active.INACTIVE) throw this.controlUnavailable();
-      return this.setControl(this.cwu, 'CWU', 'DHWMode', value === C.Active.ACTIVE ? 'Still_On' : 'Stop');
+      return this.setControl(this.cwu, 'CWU', 'DHWMode', value === C.Active.ACTIVE ? 'Still_On' : 'Stop', active);
     });
     threshold.onSet(value => {
       if (!targetCommand(value, this.ranges.cwu)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
-      return this.setControl(this.cwu, 'CWU', 'DHWTempCmd', value);
+      return this.setControl(this.cwu, 'CWU', 'DHWTempCmd', value, threshold);
     });
   }
 
@@ -155,10 +164,11 @@ class Platform {
     return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   }
 
-  async setControl(control, label, field, value) {
+  async setControl(control, label, field, value, responseCharacteristic) {
     if (this.writeInProgress) {
       // A concurrent command is not queued or replayed after the first.
       if (this.activeControl) this.activeControl.conflict = true;
+      this.log.warn?.(label + ' command not sent: another Timel command is in progress.');
       throw this.controlUnavailable();
     }
     this.writeInProgress = true;
@@ -167,8 +177,19 @@ class Platform {
     try {
       const outcome = await control.set(field, value);
       this.refresh();
-      // HAP would cache the requested value after a successful SET. After a
-      // retry, the authoritative controller value is available via GET instead.
+      if (responseCharacteristic) {
+        this.notifyCwuReadback();
+        if (outcome === 'unconfirmed') {
+          this.cwuReadbackUntil = performance.now() + 22000;
+          this.log.warn?.(`CWU ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
+          throw this.controlUnavailable();
+        }
+        // HAP otherwise caches the value requested by Home. Return the actual
+        // readback even if the single retry reconciled to a different value.
+        const actual = this.channels.find(c => c.characteristic === responseCharacteristic)?.getValue();
+        if (actual === undefined) throw this.controlUnavailable();
+        return actual;
+      }
       if (outcome !== 'confirmed') {
         this.log.warn?.(outcome === 'reconciled'
           ? label + ' retry reconciled. Read the current controller value.'
@@ -178,7 +199,26 @@ class Platform {
     } finally {
       this.activeControl = undefined;
       this.writeInProgress = false;
+      if (this.cwuReadbackUntil > performance.now() && !this.polling && !this.stopped) {
+        clearTimeout(this.next);
+        this.next = setTimeout(() => void this.poll(), 750);
+        this.next.unref?.();
+      }
     }
+  }
+
+  notifyCwuReadback() {
+    clearTimeout(this.cwuNotifyTimer);
+    this.cwuNotifyTimer = setTimeout(() => {
+      if (this.stopped) return;
+      for (const characteristic of Object.values(this.cwuCharacteristics ?? {})) {
+        const channel = this.channels.find(c => c.characteristic === characteristic);
+        const value = channel?.getValue();
+        // Force an event after HomeKit finishes processing the write reply.
+        if (value !== undefined) characteristic.sendEventNotification(value);
+      }
+    }, 250);
+    this.cwuNotifyTimer.unref?.();
   }
 
   configureCo1(accessory, temperature) {
@@ -342,6 +382,8 @@ class Platform {
   }
 
   async poll() {
+    if (this.polling || this.stopped) return;
+    this.polling = true;
     try {
       const revision = this.writeInProgress ? undefined : this.writeRevision;
       const frame = await this.client.read();
@@ -349,8 +391,9 @@ class Platform {
       const now = performance.now();
       if (!this.writeInProgress && revision === this.writeRevision) {
         this.readings.accept(frame, now);
-        this.cwu?.observe(frame);
+        const outcome = this.cwu?.observe(frame);
         this.co1?.observe(frame);
+        if (now < this.cwuReadbackUntil && outcome === 'fresh') this.notifyCwuReadback();
       }
       this.delay = 30000;
     } catch (error) {
@@ -358,9 +401,14 @@ class Platform {
       this.delay = Math.min(this.delay * 2, 300000);
       if (error instanceof CredentialsError) this.log.warn(error.message);
       this.log.warn('Timel telemetry unavailable. Retrying in %d seconds.', this.delay / 1000);
+    } finally {
+      this.polling = false;
     }
     this.refresh();
-    this.next = setTimeout(() => void this.poll(), this.delay);
+    const resync = performance.now() < this.cwuReadbackUntil;
+    // The short reconciliation window is read-only and still respects failures/backoff.
+    this.next = setTimeout(() => void this.poll(), resync && this.delay === 30000 ? 2000 : this.delay);
+    this.next.unref?.();
   }
 }
 
