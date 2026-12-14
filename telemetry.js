@@ -86,7 +86,7 @@ function modulation(frame) {
 function burnerHeating(frame) {
   const mode = burnerStatus(frame)?.[1];
   if (mode === 'MOD' || mode === 'PRA') return '1';
-  if (mode === 'STO' || mode === 'OFF') return '0';
+  if (mode === 'STO' || mode === 'OFF' || mode === 'CZU') return '0';
 }
 
 // Boiler alarm labels and ordering from Timel's public Polish web panel.

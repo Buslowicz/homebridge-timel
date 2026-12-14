@@ -52,7 +52,7 @@ test('burner and alarm indicators match the confirmed panel states and keep unkn
     ['PRA03102011000', '00000000000A000000', [31, true, true]],
     ['STO00000000000', '000000000000000000', [0, false, false]],
     ['OFF00000000000', '000000000000000000007', [0, false, true]],
-    ['CZU00000000000', '00000000000?000000', [0, undefined, undefined]],
+    ['CZU00000000000', '00000000000?000000', [0, false, undefined]],
     ['ROZ04409900000', '0', [44, undefined, undefined]],
     ['NEW00000000000', undefined, [undefined, undefined, undefined]],
     ['MOD', '00000000000Z000000', [undefined, undefined, undefined]],
@@ -308,12 +308,20 @@ test('dynamic platform restores stable read-only sensors and removes disabled ou
   first.readings.accept({ ...frame, FrameType: 'DataSent' }, performance.now());
   assert.equal(heatingContact.state.get(), 0);
   assert.equal(alarmContact.state.get(), 1);
-  first.readings.accept({ FrameType: 'SkzpData', DevStatus: 'CZU00000000000' }, performance.now());
+  first.readings.accept({ FrameType: 'SkzpData', DevStatus: 'MOD10006001000' }, performance.now());
   first.refresh();
-  for (const contact of [heatingContact, alarmContact]) {
-    assert.throws(contact.state.get);
-    assert.equal(contact.fault.get(), 1);
-  }
+  assert.equal(heatingContact.state.get(), 1);
+  first.readings.accept({ FrameType: 'SkzpData', DevStatus: 'CZU00000001000' }, performance.now());
+  first.refresh();
+  assert.equal(heatingContact.state.get(), 0);
+  assert.equal(heatingContact.fault.get(), 0);
+  assert.equal(heating.get(), false);
+  assert.throws(alarmContact.state.get);
+  assert.equal(alarmContact.fault.get(), 1);
+  first.readings.accept({ FrameType: 'SkzpData', DevStatus: 'ROZ00000001000' }, performance.now());
+  first.refresh();
+  assert.throws(heatingContact.state.get);
+  assert.equal(heatingContact.fault.get(), 1);
   first.readings.accept(frame, performance.now() - 180_001);
   for (const contact of [heatingContact, alarmContact]) assert.throws(contact.state.get);
 
