@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Cwu, Co1, comfortCommand, targetCommand } = require('./cwu');
+const { Cwu, Co1, comfortCommand, targetCommand, temperatureRanges } = require('./cwu');
 const { TimelClient } = require('./telemetry');
 
 const device = 'fixture-cwu';
@@ -15,7 +15,7 @@ function sample(sec, changes = {}, utc = 86398 + sec, up = 100 + sec) {
   return { ...base, TimeStamp: hhmmss, UpTime: `0d0h${Math.floor(up / 60)}m${up % 60}s`, ...changes };
 }
 
-function setup(reads = [], acknowledgments = [], Control = Cwu) {
+function setup(reads = [], acknowledgments = [], Control = Cwu, range) {
   let now = 0;
   const posts = [];
   const cwu = new Control({
@@ -34,7 +34,7 @@ function setup(reads = [], acknowledgments = [], Control = Cwu) {
       if (next instanceof Error) throw next;
       return next ?? true;
     },
-  }, device, { now: () => now, wait: async ms => { now += ms; } });
+  }, device, { now: () => now, range, wait: async ms => { now += ms; } });
   const advance = ms => { now += ms; };
   const prime = (changes = {}) => {
     assert.equal(cwu.observe(sample(0, changes)), 'seed');
@@ -235,4 +235,44 @@ test('CWU accepts the dated Timel firmware format used on the actual controller'
   prime(room);
   assert.equal(await cwu.set('DHWTempCmd',49),'confirmed');
   assert.deepEqual(posts,[{DHWTempCmd:'4900'}]);
+});
+
+test('temperature configuration defaults and malformed pairs fall back independently', () => {
+  const defaults={cwu:{min:20,max:60},co1:{min:7,max:30}};
+  assert.deepEqual(temperatureRanges(),defaults);
+  assert.deepEqual(temperatureRanges({cwuMinTemp:40,cwuMaxTemp:65,co1MinTemp:10.1,co1MaxTemp:31.2}),
+    {cwu:{min:40,max:65},co1:{min:10.1,max:31.2}});
+  const warnings=[];
+  for(const config of [{cwuMaxTemp:90},{cwuMinTemp:19},{cwuMinTemp:60},{cwuMaxTemp:50.5},{cwuMaxTemp:null},
+    {cwuMaxTemp:'65'},{co1MinTemp:6.9},{co1MaxTemp:50.1},{co1MinTemp:8.05},{co1MinTemp:31}]) {
+    assert.deepEqual(temperatureRanges(config,m=>warnings.push(m)),defaults);
+  }
+  assert.equal(warnings.length,10);
+  assert.deepEqual(temperatureRanges({co1MinTemp:12,cwuMaxTemp:89}),{...defaults,co1:{min:12,max:30}});
+});
+
+test('both controls and their API transports enforce configured limits while raw values survive', async () => {
+  const ranges=temperatureRanges({cwuMinTemp:40,cwuMaxTemp:65,co1MinTemp:16,co1MaxTemp:32});
+  const water={DHWTempCmd:'3900'};
+  const {cwu,prime,posts}=setup([sample(1,water),sample(1,water),sample(3,{DHWTempCmd:'6500'})],[],Cwu,ranges.cwu);
+  prime(water);
+  assert.equal(cwu.current().target,39);
+  assert.equal(await cwu.set('DHWMode','Still_On'),'unconfirmed');
+  assert.equal(await cwu.set('DHWTempCmd',39),'unconfirmed');
+  assert.equal(await cwu.set('DHWTempCmd',66),'unconfirmed');
+  assert.equal(await cwu.set('DHWTempCmd',65),'confirmed');
+  assert.deepEqual(posts,[{DHWTempCmd:'6500'}]);
+  const {cwu:co1,prime:primeCo1,posts:cv}=setup([sample(1,room),sample(3,{...room,CH1RoomTempCom:'3200'})],[],Co1,ranges.co1);
+  primeCo1(room);
+  assert.equal(await co1.set('CH1RoomTempCom',15.9),'unconfirmed');
+  assert.equal(await co1.set('CH1RoomTempCom',32.1),'unconfirmed');
+  assert.equal(await co1.set('CH1RoomTempCom',32),'confirmed');
+  assert.deepEqual(cv,[{CH1RoomTempCom:'3200'}]);
+  const env={TIMEL_EMAIL:'fixture@example.invalid',TIMEL_PASSWORD:'fixture'};
+  const client=new TimelClient(device,env,async url=>Response.json(url.endsWith('/login')?{token:'fixture'}:base),undefined,true,true,ranges);
+  await client.read();
+  await assert.rejects(client.postCwu({DHWTempCmd:'6600'}));
+  await assert.rejects(client.postCo1({CH1RoomTempCom:'3210'}));
+  assert.equal(await client.postCwu({DHWTempCmd:'6500'}),true);
+  assert.equal(await client.postCo1({CH1RoomTempCom:'3200'}),true);
 });

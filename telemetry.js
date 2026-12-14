@@ -189,7 +189,8 @@ class TimelClient {
   #token;
   #cwuEnabled;
   #co1Enabled;
-  constructor(id, env = process.env, request = fetch, credentialsFile, cwuEnabled = false, co1Enabled = false) {
+  #ranges;
+  constructor(id, env = process.env, request = fetch, credentialsFile, cwuEnabled = false, co1Enabled = false, ranges) {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) throw Error('Invalid controller ID');
     this.id = id;
     this.env = env;
@@ -197,6 +198,7 @@ class TimelClient {
     this.credentialsFile = credentialsFile;
     this.#cwuEnabled = cwuEnabled === true;
     this.#co1Enabled = co1Enabled === true;
+    this.#ranges = ranges;
   }
 
   async call(path, options, signal = AbortSignal.timeout(8000)) {
@@ -224,7 +226,7 @@ class TimelClient {
     const keys = Object.keys(body);
     const validMode = keys[0] === 'DHWMode' && ['Stop', 'Still_On'].includes(body.DHWMode);
     const validTarget = keys[0] === 'DHWTempCmd' && typeof body.DHWTempCmd === 'string' &&
-      targetCommand(Number(body.DHWTempCmd) / 100) === body.DHWTempCmd;
+      targetCommand(Number(body.DHWTempCmd) / 100, this.#ranges?.cwu) === body.DHWTempCmd;
     if (!this.#cwuEnabled || !this.#token || keys.length !== 1 || !(validMode || validTarget)) {
       throw Error('CWU write unavailable');
     }
@@ -233,7 +235,7 @@ class TimelClient {
 
   async postCo1(body, signal) {
     if (!this.#co1Enabled || !this.#token || Object.keys(body).length !== 1 ||
-        typeof body[comfortField] !== 'string' || comfortCommand(Number(body[comfortField]) / 100) !== body[comfortField]) {
+        typeof body[comfortField] !== 'string' || comfortCommand(Number(body[comfortField]) / 100, this.#ranges?.co1) !== body[comfortField]) {
       throw Error('CO1 write unavailable');
     }
     return this.#postControl(body, signal);
