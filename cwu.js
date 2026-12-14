@@ -7,39 +7,56 @@ const maxTarget = 60;
 const minComfort = 7;
 const maxComfort = 30;
 const comfortField = 'CH1RoomTempCom';
+const defaultCwuRange = Object.freeze({ min: minTarget, max: maxTarget });
+const defaultCo1Range = Object.freeze({ min: minComfort, max: maxComfort });
+const cwuBounds = Object.freeze({ min: 20, max: 85 });
+const co1Bounds = Object.freeze({ min: 7, max: 50 });
+
+function encodeTarget(value, { min, max }, precision) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) return;
+  const ticks = Math.round(value * precision);
+  if (Math.abs(value * precision - ticks) < 1e-8) return String(ticks * (100 / precision));
+}
+function normalizeRange(config, prefix, defaults, bounds, precision, warn) {
+  const min = config[prefix + 'MinTemp'] === undefined ? defaults.min : config[prefix + 'MinTemp'];
+  const max = config[prefix + 'MaxTemp'] === undefined ? defaults.max : config[prefix + 'MaxTemp'];
+  if (min < max && encodeTarget(min, bounds, precision) && encodeTarget(max, bounds, precision)) return Object.freeze({ min, max });
+  warn?.(`Invalid ${prefix.toUpperCase()} temperature range; using ${defaults.min}–${defaults.max} °C.`);
+  return defaults;
+}
+function temperatureRanges(config = {}, warn) {
+  return {
+    cwu: normalizeRange(config,'cwu',defaultCwuRange,cwuBounds,1,warn),
+    co1: normalizeRange(config,'co1',defaultCo1Range,co1Bounds,10,warn),
+  };
+}
 const cwuProfile = {
   same: (a, b) => a.mode === b.mode && a.target === b.target,
   canWrite: ({ mode }) => modes.has(mode),
-  command(field, value) {
+  command(field, value, range) {
     if (field === 'DHWMode' && modes.has(value)) return { DHWMode: value };
-    if (field === 'DHWTempCmd' && targetCommand(value)) return { DHWTempCmd: targetCommand(value) };
+    if (field === 'DHWTempCmd' && targetCommand(value, range)) return { DHWTempCmd: targetCommand(value, range) };
   },
   expected: (baseline, field, value) => ({ ...baseline, [field === 'DHWMode' ? 'mode' : 'target']: value }),
-  allowed: (baseline, field, value) => !(field === 'DHWMode' && value === 'Still_On' && baseline.target > maxTarget),
+  allowed: (baseline, field, value, range) => !(field === 'DHWMode' && value === 'Still_On' &&
+    (baseline.target < range.min || baseline.target > range.max)),
   send: (client, body, signal) => client.postCwu(body, signal),
 };
 const co1Profile = {
   same: (a, b) => a.roomMode === b.roomMode && a.circuit === b.circuit && a.target === b.target,
   canWrite: ({ roomMode, circuit, actual }) => circuit === 'Active' && roomMode === 'Comfort' && actual !== undefined,
-  command: (field, value) => field === comfortField && comfortCommand(value) ? { [comfortField]: comfortCommand(value) } : undefined,
+  command: (field, value, range) => field === comfortField && comfortCommand(value, range) ? { [comfortField]: comfortCommand(value, range) } : undefined,
   expected: (baseline, _field, value) => ({ ...baseline, target: value }),
   allowed: () => true,
   send: (client, body, signal) => client.postCo1(body, signal),
 };
-const controllerReadMax = 85;
+const controllerReadMax = cwuBounds.max;
 const maxAge = 45_000;
 const modes = new Set(['Stop', 'Still_On']);
 
 
-function targetCommand(value) {
-  if (Number.isInteger(value) && value >= minTarget && value <= maxTarget) return String(value * 100);
-}
-
-function comfortCommand(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < minComfort || value > maxComfort) return;
-  const tenths = Math.round(value * 10);
-  if (Math.abs(tenths - value * 10) < 1e-8) return String(tenths * 10);
-}
+function targetCommand(value, range = defaultCwuRange) { return encodeTarget(value, range, 1); }
+function comfortCommand(value, range = defaultCo1Range) { return encodeTarget(value, range, 10); }
 
 function parseFrame(frame, device, profile) {
   if (frame?.FrameType !== 'SkzpData' || frame.DevId !== device ||
@@ -82,9 +99,9 @@ class VerifiedControl {
   revision = 0;
   conflict = false;
 
-  constructor(client, device, profile, { now = () => performance.now(), wait = sleep,
+  constructor(client, device, profile, range, { now = () => performance.now(), wait = sleep,
     settleMs = 1600, timeoutMs = 7500 } = {}) {
-    Object.assign(this, { client, device, profile, now, wait, settleMs, timeoutMs });
+    Object.assign(this, { client, device, profile, range, now, wait, settleMs, timeoutMs });
     this.shutdown = new AbortController();
   }
 
@@ -126,7 +143,7 @@ class VerifiedControl {
       this.conflict = true;
       return 'unconfirmed';
     }
-    const body = this.profile.command(field, value);
+    const body = this.profile.command(field, value, this.range);
     if (!body || !this.current() || this.shutdown.signal.aborted) return 'unconfirmed';
     this.busy = true;
     this.revision++;
@@ -153,7 +170,7 @@ class VerifiedControl {
       if (this.profile.same(expected, baseline)) return 'confirmed';
       // A pre-existing out-of-range setpoint is kept as telemetry. Never
       // turn that stored setpoint on as a side effect of enabling CWU.
-      if (!this.profile.allowed(baseline, field, value)) return 'unconfirmed';
+      if (!this.profile.allowed(baseline, field, value, this.range)) return 'unconfirmed';
       let eligible = await post();
       let retried = false;
       await pause(this.settleMs);
@@ -195,11 +212,11 @@ class VerifiedControl {
 }
 
 class Cwu extends VerifiedControl {
-  constructor(client, device, options) { super(client, device, cwuProfile, options); }
+  constructor(client, device, options) { super(client, device, cwuProfile, options?.range ?? defaultCwuRange, options); }
 }
 
 class Co1 extends VerifiedControl {
-  constructor(client, device, options) { super(client, device, co1Profile, options); }
+  constructor(client, device, options) { super(client, device, co1Profile, options?.range ?? defaultCo1Range, options); }
 }
 
-module.exports = { Cwu, Co1, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand };
+module.exports = { Cwu, Co1, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges };

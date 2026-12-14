@@ -1,7 +1,7 @@
 'use strict';
 
 const { sensors, fuelReadings, validFuelCorrection, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
-const { Cwu, Co1, minTarget, maxTarget, minComfort, maxComfort, comfortField, comfortCommand, modes } = require('./cwu');
+const { Cwu, Co1, comfortField, targetCommand, comfortCommand, modes, temperatureRanges } = require('./cwu');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 const contacts = [
@@ -25,9 +25,10 @@ class Platform {
     const correction = config.fuelCorrectionFactor;
     this.fuelFactor = validFuelCorrection(correction) ? correction : 1;
     if (correction !== undefined && !validFuelCorrection(correction)) log.warn?.('Invalid fuel correction factor; using 1.');
-    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile, cwuEnabled, co1Enabled);
-    if (cwuEnabled) this.cwu = new Cwu(this.client, config.controllerId);
-    if (co1Enabled) this.co1 = new Co1(this.client, config.controllerId);
+    this.ranges = temperatureRanges(config, message => log.warn?.(message));
+    this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile, cwuEnabled, co1Enabled, this.ranges);
+    if (cwuEnabled) this.cwu = new Cwu(this.client, config.controllerId, { range: this.ranges.cwu });
+    if (co1Enabled) this.co1 = new Co1(this.client, config.controllerId, { range: this.ranges.co1 });
     api.on('didFinishLaunching', () => {
       this.configureSensors();
       this.refresh();
@@ -110,7 +111,7 @@ class Platform {
     targetMode.setProps({ validValues: [C.TargetHeaterCoolerState.HEAT] });
     const threshold = service.getCharacteristic(C.HeatingThresholdTemperature);
     threshold.value = null;
-    threshold.setProps({ minValue: minTarget, maxValue: maxTarget, minStep: 1 });
+    threshold.setProps({ minValue: this.ranges.cwu.min, maxValue: this.ranges.cwu.max, minStep: 1 });
     const known = () => {
       const reading = this.cwu.current();
       if (modes.has(reading?.mode)) return reading;
@@ -128,7 +129,7 @@ class Platform {
       }],
       [threshold, () => {
         const target = this.cwu.current()?.target;
-        if (Number.isInteger(target) && target <= maxTarget) return target;
+        if (targetCommand(target, this.ranges.cwu)) return target;
       }],
     ]) {
       characteristic.getDefaultValue = () => null;
@@ -143,7 +144,10 @@ class Platform {
       if (value !== C.Active.ACTIVE && value !== C.Active.INACTIVE) throw this.controlUnavailable();
       return this.setControl(this.cwu, 'CWU', 'DHWMode', value === C.Active.ACTIVE ? 'Still_On' : 'Stop');
     });
-    threshold.onSet(value => this.setControl(this.cwu, 'CWU', 'DHWTempCmd', value));
+    threshold.onSet(value => {
+      if (!targetCommand(value, this.ranges.cwu)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
+      return this.setControl(this.cwu, 'CWU', 'DHWTempCmd', value);
+    });
   }
 
   controlUnavailable() {
@@ -197,7 +201,7 @@ class Platform {
     current.setProps({ minValue: -20, maxValue: 65, minStep: 0.01 });
     const target = service.getCharacteristic(C.TargetTemperature);
     target.value = null;
-    target.setProps({ minValue: minComfort, maxValue: maxComfort, minStep: 0.1 });
+    target.setProps({ minValue: this.ranges.co1.min, maxValue: this.ranges.co1.max, minStep: 0.1 });
     const mode = service.getCharacteristic(C.TargetHeatingCoolingState);
     mode.updateValue(C.TargetHeatingCoolingState.HEAT);
     mode.setProps({ validValues: [C.TargetHeatingCoolingState.HEAT] });
@@ -211,14 +215,14 @@ class Platform {
       if (value !== C.TemperatureDisplayUnits.CELSIUS) throw this.controlUnavailable();
     });
     target.onSet(value => {
-      if (!comfortCommand(value)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
+      if (!comfortCommand(value, this.ranges.co1)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
       return this.setControl(this.co1, 'CO1', comfortField, value);
     });
     for (const [characteristic, get] of [
       [current, () => this.co1.current()?.actual],
       [target, () => {
         const state = this.co1.current();
-        if (state?.roomMode === 'Comfort' && state.circuit === 'Active' && comfortCommand(state.target)) return state.target;
+        if (state?.roomMode === 'Comfort' && state.circuit === 'Active' && comfortCommand(state.target, this.ranges.co1)) return state.target;
       }],
       [service.getCharacteristic(C.CurrentHeatingCoolingState), () => {
         const state = this.co1.current();

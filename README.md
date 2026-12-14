@@ -131,16 +131,26 @@ By default, the existing Apple Home sensors remain read-only. Enable the
 switches independently in Homebridge settings. Accessory UUIDs are retained
 and starting or updating the plugin sends no controller commands.
 
-- **CWU** (`cwuControl`): HeaterCooler, on/off and hot-water setpoint (20–60 °C,
+- **CWU** (`cwuControl`): HeaterCooler, on/off and hot-water setpoint (default range 20–60 °C,
   whole degrees). On selects Timel's `Still_On` mode and Off selects `Stop`.
   The plugin does not override an existing Timel timer mode or enable a
-  previously configured setpoint above 60 °C.
+  previously configured setpoint outside the chosen range.
 - **Podłogówka** (`co1Control`): thermostat for the **room comfort
-  temperature** (7–30 °C, 0.1 °C steps), not the floor supply temperature.
+  temperature** (default range 7–30 °C, 0.1 °C steps), not the floor supply temperature.
   Writes require active CO1 in Comfort mode and a valid room reading. No
   switching the circuit off, changing schedules, or editing mixing-valve
   setpoints. The legacy `CH1RoomTempCom` field matches the official Timel
   web panel for this frame format on SKZP-02S V2.10.
+
+Set `cwuMinTemp` / `cwuMaxTemp` and `co1MinTemp` / `co1MaxTemp` in the
+plugin settings to customize the control ranges. The same limits apply
+to the Apple Home tile and to commands sent to Timel. A malformed pair
+falls back to the default range and logs a warning. A restart updates
+the control ranges without changing any existing controller setpoint.
+The outer limits follow the Timel web panel's input bounds, not a recommendation
+for operating temperatures. Higher tank setpoints increase scald risk if
+the water delivered to taps is not safely limited. See
+[ASHRAE: Service Water Heating](https://handbook.ashrae.org/Handbooks/A15/IP/a15_ch50/a15_ch50_ip.aspx).
 
 Both switches are experimental and have been tested with simulated controller
 responses, not by writing to live hardware. A write requires fresh

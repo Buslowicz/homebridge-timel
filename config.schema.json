@@ -21,13 +21,45 @@
         "title": "CO1 room thermostat (experimental)",
         "type": "boolean",
         "default": false,
-        "description": "Enable control of the CO1 room comfort target up to 30 °C when CO1 is active in Comfort mode. Does not switch the circuit or change the supply temperature."
+        "description": "Enable control of the CO1 room comfort target when CO1 is active in Comfort mode. Does not switch the circuit or change the supply temperature."
+      },
+      "co1MinTemp": {
+        "title": "CO1 minimum room setpoint (°C)",
+        "type": "number",
+        "default": 7,
+        "minimum": 7,
+        "maximum": 50,
+        "description": "Room comfort temperature, in 0.1 °C steps. Must be lower than the CO1 maximum."
+      },
+      "co1MaxTemp": {
+        "title": "CO1 maximum room setpoint (°C)",
+        "type": "number",
+        "default": 30,
+        "minimum": 7,
+        "maximum": 50,
+        "description": "Room comfort temperature, in 0.1 °C steps. Does not change the supply temperature limit."
       },
       "cwuControl": {
         "title": "CWU water heater (experimental)",
         "type": "boolean",
         "default": false,
-        "description": "Enable On/Off and hot-water target control up to 60 °C on SKZP-02S V2.10. Does not change a controller schedule."
+        "description": "Enable On/Off and hot-water target control on SKZP-02S V2.10. Does not change a controller schedule."
+      },
+      "cwuMinTemp": {
+        "title": "CWU minimum tank setpoint (°C)",
+        "type": "integer",
+        "default": 20,
+        "minimum": 20,
+        "maximum": 85,
+        "description": "Whole degrees. Must be lower than the CWU maximum."
+      },
+      "cwuMaxTemp": {
+        "title": "CWU maximum tank setpoint (°C)",
+        "type": "integer",
+        "default": 60,
+        "minimum": 20,
+        "maximum": 85,
+        "description": "Whole degrees. This is the tank setpoint, not a safe tap temperature. Keep the default unless your installation is rated and has suitable anti-scald protection."
       },
       "credentialsFile": {
         "title": "Credentials file (optional)",
