@@ -161,9 +161,12 @@ in Apple Home while the controller is checked every 5 seconds for up to
 remain independent of the optimistic display. The first matching fresh
 controller frame ends the pending state. On timeout, the bridge logs an
 unconfirmed command and returns to real controller state (or unavailable
-if no fresh state exists). There is no automatic command replay. Fresh
-preflight validation, configured range guards and exclusive command
-handling still apply.
+if no fresh state exists). There is no automatic command replay. The last structurally valid advancing report can be displayed for up to
+90 seconds, independently of verified write readiness. Duplicates cannot
+extend that display indefinitely. If continuity is not established yet,
+preflight tries to obtain fresh verified frames for up to 10 seconds before
+sending anything. The strict timestamp checks, configured range guards and
+exclusive command handling still apply.
 Current heating status follows the controller's pump outputs, not a sensor
 measurement of delivered heat. Existing diagnostic values remain read-only
 and show the controller's actual configured settings even outside the controls' ranges.

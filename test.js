@@ -487,7 +487,7 @@ test('all controls expose optimistic values immediately, keep actual telemetry, 
     let target=21; let result='confirmed'; let mode='Stop';
     let complete;
     const received = [];
-    const control={canSet:()=>true,current:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active',mode}),
+    const control={canSet:()=>true,reported:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active',mode}),
       reason:'no fresh confirming controller frame',async set(key,value){
         received.push([key,value]);
         await new Promise(resolve=>{complete=resolve;});

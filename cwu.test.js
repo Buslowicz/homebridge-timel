@@ -437,3 +437,52 @@ test('a pending command ends on shutdown without another read or write', async (
   assert.equal(cwu.current().target,47);
   assert.deepEqual(posts,[{DHWTempCmd:'4900'}]);
 });
+
+test('all controls display recent advancing reports independently of strict continuity', () => {
+  const co2={C108:'1840',C112:'1',C113:'1970',C116:'2',CH2Mode:'Active'};
+  for (const [Control,data,field] of [[Co1,room,'CH1RoomTempCom'],[Co2,co2,'C113'],[Cwu,base,'DHWTempCmd']]) {
+    const {cwu,prime,advance}=setup([],[],Control);
+    prime(data);
+    advance(30000);
+    const changed=sample(16,{...data,[field]:'2200'});
+    assert.equal(cwu.observe(changed),'discontinuity');
+    assert.equal(cwu.current(),undefined);
+    assert.equal(cwu.reported().target,22);
+    advance(30000);
+    assert.equal(cwu.observe(changed),'seed');
+    advance(30000);
+    assert.equal(cwu.observe(changed),'duplicate');
+    advance(30000);
+    assert.ok(['duplicate','seed'].includes(cwu.observe(changed)));
+    assert.equal(cwu.reported(),undefined);
+    assert.equal(cwu.current(),undefined);
+  }
+});
+
+test('read-only report does not authorize a write until strict preflight continuity is restored', async () => {
+  const {cwu,prime,posts,advance}=setup([sample(16),sample(18),sample(23,{DHWTempCmd:'4900'})]);
+  prime();
+  advance(30000);
+  assert.equal(cwu.observe(sample(16)),'discontinuity');
+  assert.equal(cwu.current(),undefined);
+  assert.equal(cwu.reported().target,47);
+  assert.equal(await cwu.set('DHWTempCmd',49),'confirmed');
+  assert.deepEqual(posts,[{DHWTempCmd:'4900'}]);
+  const stale=setup(Array.from({length:15},()=>sample(16)));
+  stale.prime();
+  stale.advance(30000);
+  stale.cwu.observe(sample(16));
+  assert.equal(await stale.cwu.set('DHWTempCmd',49),'unconfirmed');
+  assert.deepEqual(stale.posts,[]);
+});
+
+test('older frames and invalid controller identity do not extend reported state', () => {
+  const {cwu,prime,advance}=setup();
+  prime();
+  advance(1000);
+  cwu.observe(sample(0,{DHWTempCmd:'5100'}));
+  assert.equal(cwu.reported().target,47);
+  cwu.observe(sample(2,{DevId:'different'}));
+  assert.equal(cwu.reported(),undefined);
+  assert.equal(cwu.current(),undefined);
+});

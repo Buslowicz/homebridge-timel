@@ -43,9 +43,12 @@ class Platform {
     if (correction !== undefined && !validFuelCorrection(correction)) log.warn?.('Invalid fuel correction factor; using 1.');
     this.ranges = temperatureRanges(config, message => log.warn?.(message));
     this.client = new TimelClient(config.controllerId, process.env, fetch, config.credentialsFile, cwuEnabled, co1Enabled, this.ranges, co2Enabled);
-    if (cwuEnabled) this.cwu = new Cwu(this.client, config.controllerId, { range: this.ranges.cwu });
-    if (co1Enabled) this.co1 = new Co1(this.client, config.controllerId, { range: this.ranges.co1 });
-    if (co2Enabled) this.co2 = new Co2(this.client, config.controllerId, { range: this.ranges.co2 });
+    const options = (label, range) => ({ range, onIssue: ({ uptime, clock, local }) => {
+      log.warn?.(`${label} controller timestamps lost continuity: uptime delta=${uptime}s, clock delta=${clock}s, arrival delta=${local}s.`);
+    } });
+    if (cwuEnabled) this.cwu = new Cwu(this.client, config.controllerId, options('CWU', this.ranges.cwu));
+    if (co1Enabled) this.co1 = new Co1(this.client, config.controllerId, options('CO1', this.ranges.co1));
+    if (co2Enabled) this.co2 = new Co2(this.client, config.controllerId, options('CO2', this.ranges.co2));
     api.on('didFinishLaunching', () => {
       this.configureSensors();
       this.refresh();
@@ -156,11 +159,11 @@ class Platform {
     const threshold = service.getCharacteristic(C.HeatingThresholdTemperature);
     this.bindControlTemperature(threshold, this.cwu, 'CWU', 'DHWTempCmd', this.ranges.cwu, targetCommand);
     const known = () => {
-      const reading = this.cwu.current();
+      const reading = this.cwu.reported();
       if (modes.has(reading?.mode)) return reading;
     };
     this.bindControlState(this.cwu, [active, current, threshold], [
-      [temp, () => this.cwu.current()?.actual],
+      [temp, () => this.cwu.reported()?.actual ?? this.readings.get('DHWTempAct', performance.now())],
       [active, () => {
         const reading = known();
         if (reading) return reading.mode === 'Stop' ? C.Active.INACTIVE : C.Active.ACTIVE;
@@ -171,7 +174,7 @@ class Platform {
         if (reading?.pump !== undefined) return reading.pump ? C.CurrentHeaterCoolerState.HEATING : C.CurrentHeaterCoolerState.IDLE;
       }],
       [threshold, () => {
-        const target = this.cwu.current()?.target;
+        const target = this.cwu.reported()?.target;
         if (targetCommand(target, this.ranges.cwu)) return target;
       }],
     ]);
@@ -316,13 +319,13 @@ class Platform {
     this.bindFixedControlValue(service.getCharacteristic(C.TemperatureDisplayUnits), C.TemperatureDisplayUnits.CELSIUS, false);
     const heatingState = service.getCharacteristic(C.CurrentHeatingCoolingState);
     this.bindControlState(control, [target, heatingState], [
-      [current, () => control.current()?.actual ?? this.readings.get(label === 'CO2' ? 'CH2RoomTempAct' : 'CH1RoomTempAct', performance.now())],
+      [current, () => control.reported()?.actual ?? this.readings.get(label === 'CO2' ? 'CH2RoomTempAct' : 'CH1RoomTempAct', performance.now())],
       [target, () => {
-        const state = control.current();
+        const state = control.reported();
         if (state?.roomMode === 'Comfort' && state.circuit === 'Active' && comfortCommand(state.target, range)) return state.target;
       }],
       [heatingState, () => {
-        const state = control.current();
+        const state = control.reported();
         if (state?.pump !== undefined) return state.pump ? C.CurrentHeatingCoolingState.HEAT : C.CurrentHeatingCoolingState.OFF;
       }],
     ]);

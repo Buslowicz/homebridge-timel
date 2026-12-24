@@ -92,6 +92,7 @@ function validControlBody(label, body, range) {
 }
 const controllerReadMax = cwuBounds.max;
 const maxAge = 45_000;
+const reportMaxAge = 90_000;
 const modes = new Set(['Stop', 'Still_On']);
 
 
@@ -135,12 +136,14 @@ function parseFrame(frame, device, profile) {
 class VerifiedControl {
   anchor;
   verified;
+  latestReport;
+  lastIssueAt = -Infinity;
   busy = false;
   reason;
 
   constructor(client, device, profile, range, { now = () => performance.now(), wait = sleep,
-    readbackIntervalMs = 5000, timeoutMs = 60000 } = {}) {
-    Object.assign(this, { client, device, profile, range, now, wait, readbackIntervalMs, timeoutMs });
+    readbackIntervalMs = 5000, timeoutMs = 60000, onIssue = () => {} } = {}) {
+    Object.assign(this, { client, device, profile, range, now, wait, readbackIntervalMs, timeoutMs, onIssue });
     this.shutdown = new AbortController();
   }
 
@@ -151,10 +154,18 @@ class VerifiedControl {
     const parsed = parseFrame(frame, this.device, this.profile);
     if (!parsed) {
       this.verified = undefined;
+      this.latestReport = undefined;
       return 'invalid';
     }
     const next = { ...parsed, received: this.now() };
     const old = this.anchor;
+    const previous = this.latestReport;
+    // Read-only presentation follows the newest structurally valid report.
+    // Repeated or older snapshots cannot extend its freshness indefinitely.
+    if (!previous || next.uptime > previous.uptime ||
+        (next.uptime < previous.uptime && next.uptime < (next.received - previous.received) / 1000 + 4)) {
+      this.latestReport = next;
+    }
     if (!old || next.received - old.received >= maxAge) {
       this.anchor = next;
       this.verified = undefined;
@@ -167,6 +178,10 @@ class VerifiedControl {
     if (elapsed <= 0 || Math.abs(clock - elapsed) > 2 || Math.abs(local - elapsed) > 4) {
       this.anchor = elapsed < 0 && next.uptime < local + 4 ? next : undefined;
       this.verified = undefined;
+      if (next.received - this.lastIssueAt >= 60000) {
+        this.lastIssueAt = next.received;
+        this.onIssue({ uptime: elapsed, clock, local: Math.round(local * 10) / 10 });
+      }
       return 'discontinuity';
     }
     this.anchor = this.verified = next;
@@ -177,8 +192,12 @@ class VerifiedControl {
     if (this.verified && this.now() - this.verified.received < maxAge) return this.verified;
   }
 
+  reported() {
+    if (this.latestReport && this.now() - this.latestReport.received < reportMaxAge) return this.latestReport;
+  }
+
   canSet(field, value) {
-    const baseline = this.current();
+    const baseline = this.current() ?? this.reported();
     return !this.busy && !this.shutdown.signal.aborted && baseline &&
       this.profile.command(field, value, this.range) && this.profile.canWrite(baseline) &&
       this.profile.allowed(baseline, field, value, this.range);
@@ -211,6 +230,12 @@ class VerifiedControl {
           this.now() - this.current().received > duplicateAge &&
           !signal.aborted && this.now() - started < 2000) {
         await pause(400);
+        preflight = await read();
+      }
+      // A structurally valid report can be displayed before continuity is
+      // established, but no POST goes out until strict verification succeeds.
+      while (!this.current() && this.reported() && !signal.aborted && this.now() - started < 10000) {
+        await pause(2000);
         preflight = await read();
       }
       const baseline = this.current();
