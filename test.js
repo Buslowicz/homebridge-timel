@@ -463,3 +463,43 @@ test('invalid explicit files never fall back or make a network request', async t
   await assert.rejects(new TimelClient('abc', { TIMEL_EMAIL: 'env' }, request).read(), /complete email/);
   assert.equal(calls, 0);
 });
+
+test('room thermostat write replies expose only verified readback and reconcile after the HAP write', async () => {
+  let Platform;
+  require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const C = {CurrentTemperature:'current',TargetTemperature:'target',
+    TargetHeatingCoolingState:{HEAT:1},CurrentHeatingCoolingState:{HEAT:1,OFF:0},TemperatureDisplayUnits:{CELSIUS:0}};
+  const events = [];
+  const warnings = [];
+  const chars = new Map();
+  const service = {setPrimaryService(){},getCharacteristic(key){
+    if (!chars.has(key)) chars.set(key,{props:{perms:['pr','pw','ev']},
+      setProps(props){this.props={...this.props,...props};},onGet(fn){this.get=fn;},onSet(fn){this.set=fn;},
+      updateValue(value){this.value=value;},sendEventNotification(value){events.push([key,value]);}});
+    return chars.get(key);
+  }};
+  const api = {on(){},hap:{Service:{Thermostat:'thermostat'},Characteristic:C,Perms:{WRITE_RESPONSE:'wr'},
+    HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed',INVALID_VALUE_IN_REQUEST:'invalid'}}};
+  for (const [label,field] of [['CO1','CH1RoomTempCom'],['CO2','C113']]) {
+    chars.clear(); events.length=0; warnings.length=0;
+    const platform = new Platform({warn:message=>warnings.push(message)},{controllerId:'fixture'},api);
+    let target=21; let result='reconciled';
+    const received = [];
+    const control={current:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active'}),
+      reason:'no fresh confirming controller frame',async set(key,value){received.push([key,value]); if(result==='reconciled')target=22; return result;}};
+    platform.configureRoomThermostat({getService:()=>service},{setHiddenService(){}},control,{min:7,max:30},label,field,label);
+    const characteristic = chars.get(C.TargetTemperature);
+    assert.ok(characteristic.props.perms.includes('wr'));
+    assert.equal(await characteristic.set(22),22);
+    assert.equal(characteristic.get(),22);
+    assert.deepEqual(received,[[field,22]]);
+    clearTimeout(platform.next);
+    await new Promise(resolve=>setTimeout(resolve,300));
+    assert.ok(events.some(([key,value])=>key===C.TargetTemperature&&value===22));
+    result='unconfirmed';
+    await assert.rejects(characteristic.set(23),/unconfirmed/);
+    assert.equal(characteristic.get(),22);
+    assert.ok(warnings.some(message=>message.includes(label)&&message.includes('no fresh confirming')));
+    clearTimeout(platform.next);clearTimeout(platform.controlNotifyTimer);
+  }
+});

@@ -192,10 +192,19 @@ class VerifiedControl {
       try { return await this.profile.send(this.client, body, signal) === true; } catch { return false; }
     };
     try {
-      const preflight = await read();
+      let preflight = await read();
+      // A repeated cloud snapshot may be older than the preflight window.
+      // Wait briefly for a new frame rather than send against stale data.
+      const duplicateAge = this.profile === cwuProfile ? 12000 : 5000;
+      while (preflight === 'duplicate' && this.current() &&
+          this.now() - this.current().received > duplicateAge &&
+          !this.conflict && !signal.aborted && this.now() - started < 2000) {
+        await pause(400);
+        preflight = await read();
+      }
       const baseline = this.current();
       if (!baseline || !this.profile.canWrite(baseline) || this.conflict || signal.aborted ||
-          (preflight !== 'fresh' && !(preflight === 'duplicate' && this.now() - baseline.received <= (this.profile === cwuProfile ? 12000 : 5000)))) {
+          (preflight !== 'fresh' && !(preflight === 'duplicate' && this.now() - baseline.received <= duplicateAge))) {
         return unconfirmed('preflight did not confirm a recent reading and supported mode');
       }
       const expected = this.profile.expected(baseline, field, value);
@@ -235,7 +244,7 @@ class VerifiedControl {
         }
         // A duplicate cannot authorize a retry or confirm a write. It can
         // precede the next genuinely fresh frame, so wait for that frame.
-        if (result !== 'echo' && (result !== 'duplicate' || this.profile !== cwuProfile)) eligible = false;
+        if (result !== 'echo' && result !== 'duplicate') eligible = false;
         await pause(400);
       }
       return unconfirmed(acknowledged ? 'no fresh confirming controller frame' : 'Timel did not acknowledge the command');

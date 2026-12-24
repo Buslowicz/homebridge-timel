@@ -338,3 +338,41 @@ test('CO2 transport opt-in is independent and only writes the supported bounded 
   assert.ok(await co2Only.postCo2({C113:'1950'}));
   assert.deepEqual(JSON.parse(requests.at(-1).body),{C113:'1950'});
 });
+
+test('room thermostats wait for a fresh preflight instead of rejecting an older duplicate', async () => {
+  const co2 = { C108:'1840', C112:'1', C113:'1970', C116:'2', CH2Mode:'Active' };
+  for (const [Control, data, field] of [[Co1, room, 'CH1RoomTempCom'], [Co2, co2, 'C113']]) {
+    const change = { [field]:'2200' };
+    const {cwu,prime,advance,posts} = setup([sample(1,data),sample(7,data),sample(9,{...data,...change})],[],Control);
+    prime(data);
+    advance(5600);
+    assert.equal(await cwu.set(field,22),'confirmed');
+    assert.deepEqual(posts,[change]);
+    const stale = setup(Array.from({length:7},()=>sample(1,data)),[],Control);
+    stale.prime(data);
+    stale.advance(5600);
+    assert.equal(await stale.cwu.set(field,22),'unconfirmed');
+    assert.deepEqual(stale.posts,[]);
+  }
+});
+
+test('room thermostats still require an acknowledged write and a fresh unchanged frame before retry', async () => {
+  const co2={C108:'1840',C112:'1',C113:'1970',C116:'2',CH2Mode:'Active'};
+  for (const [Control,data,field] of [[Co1,room,'CH1RoomTempCom'],[Co2,co2,'C113']]) {
+    const change = {[field]:'2200'};
+    const reads = [sample(1,data),sample(1,data),sample(3,data),sample(5,{...data,...change})];
+    const good = setup([...reads],[],Control);
+    good.prime(data);
+    assert.equal(await good.cwu.set(field,22),'reconciled');
+    assert.equal(good.cwu.current().target,22);
+    assert.deepEqual(good.posts,[change,change]);
+    const noAck = setup([...reads],[false],Control);
+    noAck.prime(data);
+    assert.equal(await noAck.cwu.set(field,22),'unconfirmed');
+    assert.deepEqual(noAck.posts,[change]);
+    const duplicates = setup(Array.from({length:20},()=>sample(1,data)),[],Control);
+    duplicates.prime(data);
+    assert.equal(await duplicates.cwu.set(field,22),'unconfirmed');
+    assert.deepEqual(duplicates.posts,[change]);
+  }
+});

@@ -1,6 +1,6 @@
 {
   "name": "@buslowicz/homebridge-timel",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Timel SKZP-02S temperature sensors, fuel monitoring and optional controls",
   "main": "index.js",
   "keywords": [

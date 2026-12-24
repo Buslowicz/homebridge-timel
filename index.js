@@ -29,7 +29,8 @@ class Platform {
   writeInProgress = false;
   writeRevision = 0;
   polling = false;
-  cwuReadbackUntil = 0;
+  controlReadbackUntil = 0;
+  controlCharacteristics = new Map();
 
   constructor(log, config, api) {
     Object.assign(this, { log, config, api });
@@ -48,8 +49,8 @@ class Platform {
       this.configureSensors();
       this.refresh();
       this.timer = setInterval(() => this.refresh(), 1000);
-      // Establish fresh CWU continuity soon after restart, without writes.
-      if (this.cwu) this.cwuReadbackUntil = performance.now() + 12000;
+      // Establish fresh thermostat continuity soon after restart, without writes.
+      if (this.cwu || this.co1 || this.co2) this.controlReadbackUntil = performance.now() + 12000;
       void this.poll();
     });
     api.on('shutdown', () => {
@@ -59,7 +60,7 @@ class Platform {
       this.co2?.stop();
       clearInterval(this.timer);
       clearTimeout(this.next);
-      clearTimeout(this.cwuNotifyTimer);
+      clearTimeout(this.controlNotifyTimer);
     });
   }
 
@@ -197,7 +198,7 @@ class Platform {
     targetMode.onSet(value => {
       if (value !== C.TargetHeaterCoolerState.HEAT) throw this.controlUnavailable();
     });
-    this.cwuCharacteristics = { active, current, threshold };
+    this.controlCharacteristics.set(this.cwu, [active, current, threshold]);
     active.onSet(value => {
       if (value !== C.Active.ACTIVE && value !== C.Active.INACTIVE) throw this.controlUnavailable();
       return this.setControl(this.cwu, 'CWU', 'DHWMode', value === C.Active.ACTIVE ? 'Still_On' : 'Stop', active);
@@ -228,16 +229,17 @@ class Platform {
       const outcome = await control.set(field, value);
       this.refresh();
       if (responseCharacteristic) {
-        this.notifyCwuReadback();
+        this.notifyControlReadback();
         if (outcome === 'unconfirmed') {
-          this.cwuReadbackUntil = performance.now() + 22000;
-          this.log.warn?.(`CWU ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
+          this.controlReadbackUntil = performance.now() + 22000;
+          this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
           throw this.controlUnavailable();
         }
         // HAP otherwise caches the value requested by Home. Return the actual
         // readback even if the single retry reconciled to a different value.
         const actual = this.channels.find(c => c.characteristic === responseCharacteristic)?.getValue();
         if (actual === undefined) throw this.controlUnavailable();
+        this.controlReadbackUntil = performance.now() + 12000;
         return actual;
       }
       if (outcome !== 'confirmed') {
@@ -249,7 +251,7 @@ class Platform {
     } finally {
       this.activeControl = undefined;
       this.writeInProgress = false;
-      if (this.cwuReadbackUntil > performance.now() && !this.polling && !this.stopped) {
+      if (this.controlReadbackUntil > performance.now() && !this.polling && !this.stopped) {
         clearTimeout(this.next);
         this.next = setTimeout(() => void this.poll(), 750);
         this.next.unref?.();
@@ -257,18 +259,18 @@ class Platform {
     }
   }
 
-  notifyCwuReadback() {
-    clearTimeout(this.cwuNotifyTimer);
-    this.cwuNotifyTimer = setTimeout(() => {
+  notifyControlReadback() {
+    clearTimeout(this.controlNotifyTimer);
+    this.controlNotifyTimer = setTimeout(() => {
       if (this.stopped) return;
-      for (const characteristic of Object.values(this.cwuCharacteristics ?? {})) {
+      for (const characteristic of [...this.controlCharacteristics.values()].flat()) {
         const channel = this.channels.find(c => c.characteristic === characteristic);
         const value = channel?.getValue();
         // Force an event after HomeKit finishes processing the write reply.
         if (value !== undefined) characteristic.sendEventNotification(value);
       }
     }, 250);
-    this.cwuNotifyTimer.unref?.();
+    this.controlNotifyTimer.unref?.();
   }
 
   configureRoomThermostat(accessory, temperature, control, range, label, field, name) {
@@ -291,7 +293,8 @@ class Platform {
     current.setProps({ minValue: -20, maxValue: 65, minStep: 0.01 });
     const target = service.getCharacteristic(C.TargetTemperature);
     target.value = null;
-    target.setProps({ minValue: range.min, maxValue: range.max, minStep: 0.1 });
+    target.setProps({ minValue: range.min, maxValue: range.max, minStep: 0.1,
+      perms: [...new Set([...target.props.perms, hap.Perms.WRITE_RESPONSE])] });
     const mode = service.getCharacteristic(C.TargetHeatingCoolingState);
     mode.updateValue(C.TargetHeatingCoolingState.HEAT);
     mode.setProps({ validValues: [C.TargetHeatingCoolingState.HEAT] });
@@ -306,15 +309,17 @@ class Platform {
     });
     target.onSet(value => {
       if (!comfortCommand(value, range)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
-      return this.setControl(control, label, field, value);
+      return this.setControl(control, label, field, value, target);
     });
+    const heatingState = service.getCharacteristic(C.CurrentHeatingCoolingState);
+    this.controlCharacteristics.set(control, [target, heatingState]);
     for (const [characteristic, get] of [
       [current, () => control.current()?.actual ?? (label === 'CO2' ? this.readings.get('CH2RoomTempAct', performance.now()) : undefined)],
       [target, () => {
         const state = control.current();
         if (state?.roomMode === 'Comfort' && state.circuit === 'Active' && comfortCommand(state.target, range)) return state.target;
       }],
-      [service.getCharacteristic(C.CurrentHeatingCoolingState), () => {
+      [heatingState, () => {
         const state = control.current();
         if (state?.pump !== undefined) return state.pump ? C.CurrentHeatingCoolingState.HEAT : C.CurrentHeatingCoolingState.OFF;
       }],
@@ -442,10 +447,8 @@ class Platform {
       const now = performance.now();
       if (!this.writeInProgress && revision === this.writeRevision) {
         this.readings.accept(frame, now);
-        const outcome = this.cwu?.observe(frame);
-        this.co1?.observe(frame);
-        this.co2?.observe(frame);
-        if (now < this.cwuReadbackUntil && outcome === 'fresh') this.notifyCwuReadback();
+        const outcomes = [this.cwu, this.co1, this.co2].map(control => control?.observe(frame));
+        if (now < this.controlReadbackUntil && outcomes.includes('fresh')) this.notifyControlReadback();
       }
       this.delay = 30000;
     } catch (error) {
@@ -457,7 +460,7 @@ class Platform {
       this.polling = false;
     }
     this.refresh();
-    const resync = performance.now() < this.cwuReadbackUntil;
+    const resync = performance.now() < this.controlReadbackUntil;
     // The short reconciliation window is read-only and still respects failures/backoff.
     this.next = setTimeout(() => void this.poll(), resync && this.delay === 30000 ? 2000 : this.delay);
     this.next.unref?.();

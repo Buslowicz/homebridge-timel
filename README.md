@@ -157,10 +157,11 @@ only been tested with simulated controller responses. A write requires fresh
 `SkzpData` from the supported controller. The plugin ignores `DataToSend`
 and `DataSent` and only retries once, when an acknowledged write is followed
 by a fresh full reading showing the exact old setting. After the retry it
-shows the controller's actual reading, never an optimistic value. For CWU the
-bridge returns the confirmed value to HomeKit and sends a fresh state event
-after Apple's write response. If CWU readback does not arrive in time, it
-continues checking briefly without sending extra commands. Conflicting
+shows the controller's actual reading, never an optimistic value. CWU, CO1
+and CO2 return the verified value to HomeKit and send a fresh state event
+after Apple's write response. If readback does not arrive in time, the bridge
+continues checking briefly without sending extra commands. A stale duplicate
+preflight can wait briefly for a fresh frame, but does not permit a write. Conflicting
 commands, ambiguous writes, and stale readings don't authorize a repeat.
 Current heating status follows the controller's pump outputs, not a sensor
 measurement of delivered heat. Existing diagnostic values remain read-only
