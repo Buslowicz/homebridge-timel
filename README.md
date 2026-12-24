@@ -166,7 +166,11 @@ if no fresh state exists). There is no automatic command replay. The last struct
 extend that display indefinitely. If continuity is not established yet,
 preflight tries to obtain fresh verified frames for up to 10 seconds before
 sending anything. The strict timestamp checks, configured range guards and
-exclusive command handling still apply.
+exclusive transport handling still apply. A newer desired value for the same
+characteristic immediately replaces the pending UI value and cancels its
+old readback, not an already-issued POST. Intermediate corrections are
+coalesced; the newest value is sent once after any in-flight POST settles
+and gets its own bounded verification window.
 Current heating status follows the controller's pump outputs, not a sensor
 measurement of delivered heat. Existing diagnostic values remain read-only
 and show the controller's actual configured settings even outside the controls' ranges.

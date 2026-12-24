@@ -486,3 +486,49 @@ test('older frames and invalid controller identity do not extend reported state'
   assert.equal(cwu.reported(),undefined);
   assert.equal(cwu.current(),undefined);
 });
+
+test('superseding before preflight completes never sends the obsolete command', async () => {
+  const {cwu,prime,posts}=setup([sample(1)]);
+  prime();
+  const replacement=new AbortController();
+  const read=cwu.client.read;
+  cwu.client.read=async options=>{
+    const frame=await read(options);
+    replacement.abort();
+    return frame;
+  };
+  assert.equal(await cwu.set('DHWTempCmd',49,()=>{},{superseded:replacement.signal}),'superseded');
+  assert.deepEqual(posts,[]);
+});
+
+test('superseding an issued POST does not abort its transport or resend it', async () => {
+  const {cwu,prime,posts}=setup([sample(1),sample(6,{DHWTempCmd:'4900'})]);
+  prime();
+  const replacement=new AbortController();
+  const post=cwu.client.postCwu;
+  let signal;
+  let finish;
+  cwu.client.postCwu=async (body,requestSignal)=>{
+    signal=requestSignal;
+    await post(body,requestSignal);
+    await new Promise(resolve=>{finish=resolve;});
+    return true;
+  };
+  const old=cwu.set('DHWTempCmd',49,()=>{},{superseded:replacement.signal});
+  while(!finish) await Promise.resolve();
+  replacement.abort();
+  assert.equal(signal.aborted,false);
+  assert.equal(cwu.busy,true);
+  assert.equal(await cwu.set('DHWTempCmd',47),'unconfirmed');
+  finish();
+  assert.equal(await old,'superseded');
+  assert.equal(cwu.busy,false);
+  assert.deepEqual(posts,[{DHWTempCmd:'4900'}]);
+});
+
+test('a correction back to the currently reported value still sends a fresh command after an obsolete POST', async () => {
+  const {cwu,prime,posts}=setup([sample(1),sample(6),sample(11,{DHWTempCmd:'4700'})]);
+  prime();
+  assert.equal(await cwu.set('DHWTempCmd',47,()=>{},{force:true}),'confirmed');
+  assert.deepEqual(posts,[{DHWTempCmd:'4700'}]);
+});

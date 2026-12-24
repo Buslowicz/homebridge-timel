@@ -191,40 +191,68 @@ class Platform {
   }
 
   async setControl(control, label, field, value, responseCharacteristic, displayValue) {
-    if (!this.stopped && this.pendingWrite?.characteristic === responseCharacteristic &&
-        this.pendingWrite.value === displayValue) return displayValue;
-    if (this.stopped || this.writeInProgress || !control.canSet(field, value)) {
-      this.log.warn?.(label + ' command not sent: another command is pending or verified data is unavailable.');
+    const previous = this.pendingWrite;
+    if (!this.stopped && previous?.characteristic === responseCharacteristic &&
+        previous.value === displayValue) return displayValue;
+    if (this.stopped || (previous && previous.characteristic !== responseCharacteristic) ||
+        !control.canRequest(field, value)) {
+      this.log.warn?.(label + ' command not sent: another control is pending or verified data is unavailable.');
       throw this.controlUnavailable();
     }
-    this.writeInProgress = true;
-    this.writeRevision++;
-    clearTimeout(this.next);
-    this.pendingWrite = { characteristic: responseCharacteristic, value: displayValue };
+    const request = { control, label, field, target: value, characteristic: responseCharacteristic,
+      value: displayValue, cancellation: new AbortController(), expires: performance.now() + 60000 };
+    // Update desired state before cancelling the old confirmation. No outdated
+    // acknowledgement, refresh or timeout may overwrite the new value.
+    this.pendingWrite = request;
+    previous?.cancellation.abort();
     this.refresh();
-    // HAP must not wait for the up-to-one-minute hardware readback.
-    this.confirmation = this.confirmControl(control, label, field, value);
+    if (!this.writeInProgress) {
+      this.writeInProgress = true;
+      this.writeRevision++;
+      clearTimeout(this.next);
+      this.confirmation = this.confirmControls();
+    }
     return displayValue;
   }
 
-  async confirmControl(control, label, field, value) {
+  async confirmControls() {
+    // At most one transport write is in flight. If a superseded command was
+    // issued, send its replacement even when the old reported value matches.
+    let force = false;
     try {
-      const outcome = await control.set(field, value, (frame, result) => {
-        if (this.stopped) return;
-        if (result === 'fresh') this.readings.accept(frame, performance.now());
-        if (result === 'fresh' || result === 'seed' || result === 'discontinuity' || result === 'invalid') {
-          for (const other of [this.cwu, this.co1, this.co2]) {
-            if (other && other !== control) other.observe(frame);
-          }
+      while (this.pendingWrite && !this.stopped) {
+        const request = this.pendingWrite;
+        const { control, label, field, target } = request;
+        let issued = false;
+        let outcome;
+        try {
+          outcome = await control.set(field, target, (frame, result) => {
+            if (this.stopped) return;
+            if (result === 'fresh') this.readings.accept(frame, performance.now());
+            if (result === 'fresh' || result === 'seed' || result === 'discontinuity' || result === 'invalid') {
+              for (const other of [this.cwu, this.co1, this.co2]) {
+                if (other && other !== control) other.observe(frame);
+              }
+            }
+            this.refresh();
+          }, {
+            superseded: request.cancellation.signal, force,
+            onIssued: () => { issued = true; },
+            timeoutMs: request.expires - performance.now(),
+          });
+        } catch {
+          outcome = 'unconfirmed';
         }
-        this.refresh();
-      });
-      if (!this.stopped) {
-        if (outcome === 'confirmed') this.log.info?.(`${label} ${field} confirmed by controller.`);
-        else this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
+        if (this.pendingWrite !== request) {
+          force ||= issued;
+          continue;
+        }
+        if (!this.stopped) {
+          if (outcome === 'confirmed') this.log.info?.(`${label} ${field} confirmed by controller.`);
+          else this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
+        }
+        this.pendingWrite = undefined;
       }
-    } catch {
-      if (!this.stopped) this.log.warn?.(`${label} ${field} confirmation failed.`);
     } finally {
       this.pendingWrite = undefined;
       this.writeInProgress = false;

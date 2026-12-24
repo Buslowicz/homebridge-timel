@@ -487,9 +487,12 @@ test('all controls expose optimistic values immediately, keep actual telemetry, 
     let target=21; let result='confirmed'; let mode='Stop';
     let complete;
     const received = [];
-    const control={canSet:()=>true,reported:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active',mode}),
-      reason:'no fresh confirming controller frame',async set(key,value){
+    const attempts = [];
+    const control={canRequest:()=>true,reported:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active',mode}),
+      reason:'no fresh confirming controller frame',async set(key,value,onFrame,options){
         received.push([key,value]);
+        attempts.push(options);
+        options.onIssued();
         await new Promise(resolve=>{complete=resolve;});
         if(result==='confirmed') {
           if(key==='DHWMode')mode=value;
@@ -521,29 +524,42 @@ test('all controls expose optimistic values immediately, keep actual telemetry, 
     assert.equal(chars.get(C.CurrentTemperature).get(),20);
     assert.equal(platform.writeInProgress,true);
     assert.equal(await characteristic.set(22),22);
-    await assert.rejects(characteristic.set(23),/unconfirmed/);
+    assert.equal(await characteristic.set(23),23);
+    assert.equal(await characteristic.set(24),24);
+    assert.equal(characteristic.get(),24);
+    assert.equal(attempts[0].superseded.aborted,true);
+    assert.deepEqual(received,[[field,22]]);
+    if(label==='CWU') await assert.rejects(chars.get(C.Active).set(C.Active.ACTIVE),/unconfirmed/);
     await new Promise(resolve=>setTimeout(resolve,300));
-    assert.ok(!events.some(([key,value])=>key===targetKey&&value!==22));
+    assert.ok(!events.some(([key,value])=>key===targetKey&&value!==24));
     target=21.5;
     platform.refresh();
-    assert.equal(characteristic.value,22);
-    assert.equal(characteristic.get(),22);
+    assert.equal(characteristic.value,24);
+    assert.equal(characteristic.get(),24);
+    // Old acknowledgement arrives after the correction; it must not win.
+    complete();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(received,[[field,22],[field,24]]);
+    assert.equal(attempts[1].force,true);
+    assert.equal(characteristic.get(),24);
+    assert.equal(characteristic.value,24);
     complete();
     await platform.confirmation;
-    assert.equal(characteristic.get(),22);
-    assert.deepEqual(received,[[field,22]]);
+    assert.equal(characteristic.get(),24);
+    assert.deepEqual(received,[[field,22],[field,24]]);
     assert.equal(platform.writeInProgress,false);
     assert.ok(platform.next);
     assert.equal(platform.controlReadbackUntil,0);
     await new Promise(resolve=>setTimeout(resolve,300));
-    assert.ok(events.some(([key,value])=>key===targetKey&&value===22));
+    assert.ok(events.some(([key,value])=>key===targetKey&&value===24));
     result='unconfirmed';
     assert.equal(await characteristic.set(23),23);
     assert.equal(characteristic.get(),23);
     complete();
     await platform.confirmation;
-    assert.equal(characteristic.get(),22);
-    assert.equal(characteristic.value,22);
+    assert.equal(characteristic.get(),24);
+    assert.equal(characteristic.value,24);
     assert.ok(warnings.some(message=>message.includes(label)&&message.includes('no fresh confirming')));
     if(label==='CWU') {
       assert.equal(chars.get(C.Active).get(),C.Active.INACTIVE);
@@ -558,8 +574,8 @@ test('all controls expose optimistic values immediately, keep actual telemetry, 
       complete();
       await platform.confirmation;
       assert.equal(mode,'Still_On');
-      assert.equal(target,22);
-      assert.deepEqual(received,[[field,22],[field,23],['DHWMode','Still_On']]);
+      assert.equal(target,24);
+      assert.deepEqual(received,[[field,22],[field,24],[field,23],['DHWMode','Still_On']]);
     }
     clearTimeout(platform.next);clearTimeout(platform.controlNotifyTimer);
   }

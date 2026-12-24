@@ -196,28 +196,36 @@ class VerifiedControl {
     if (this.latestReport && this.now() - this.latestReport.received < reportMaxAge) return this.latestReport;
   }
 
-  canSet(field, value) {
+  canRequest(field, value) {
     const baseline = this.current() ?? this.reported();
-    return !this.busy && !this.shutdown.signal.aborted && baseline &&
+    return !this.shutdown.signal.aborted && baseline &&
       this.profile.command(field, value, this.range) && this.profile.canWrite(baseline) &&
       this.profile.allowed(baseline, field, value, this.range);
   }
 
-  async set(field, value, onFrame = () => {}) {
+  canSet(field, value) {
+    return !this.busy && this.canRequest(field, value);
+  }
+
+  async set(field, value, onFrame = () => {}, {
+    superseded, force = false, onIssued = () => {}, timeoutMs = this.timeoutMs
+  } = {}) {
     const unconfirmed = reason => {
       this.reason = reason;
       return 'unconfirmed';
     };
-    if (!this.canSet(field, value)) return unconfirmed('no verified supported setting or another command is in progress');
+    if (superseded?.aborted) return 'superseded';
+    if (timeoutMs <= 0 || !this.canSet(field, value)) return unconfirmed('no verified supported setting or another command is in progress');
     this.reason = undefined;
     this.busy = true;
     const started = this.now();
-    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.timeoutMs)]);
+    const writeSignal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(Math.ceil(timeoutMs))]);
+    const signal = superseded ? AbortSignal.any([writeSignal, superseded]) : writeSignal;
     const read = async () => {
       // Bound each request independently while respecting the overall deadline.
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
       const frame = await this.client.read({ signal: requestSignal, recoverAuth: false });
-      if (signal.aborted || this.now() - started >= this.timeoutMs) return 'expired';
+      if (signal.aborted || this.now() - started >= timeoutMs) return 'expired';
       const result = this.observe(frame);
       onFrame(frame, result);
       return result;
@@ -239,28 +247,33 @@ class VerifiedControl {
         preflight = await read();
       }
       const baseline = this.current();
+      if (superseded?.aborted) return 'superseded';
       if (!baseline || !this.profile.canWrite(baseline) || signal.aborted ||
           (preflight !== 'fresh' && !(preflight === 'duplicate' && this.now() - baseline.received <= duplicateAge))) {
         return unconfirmed('preflight did not confirm a recent reading and supported mode');
       }
       const expected = this.profile.expected(baseline, field, value);
-      if (this.profile.same(expected, baseline)) return 'confirmed';
+      if (!force && this.profile.same(expected, baseline)) return 'confirmed';
       if (!this.profile.allowed(baseline, field, value, this.range)) return unconfirmed('stored setpoint is outside the configured range');
       const issuedAt = this.now();
       const body = this.profile.command(field, value, this.range);
       // One command only: delayed snapshots are not permission to resend.
       let acknowledged = false;
       try {
+        // Never cancel an in-flight POST merely because the user corrected
+        // the desired state. The next POST waits for this request to settle.
+        onIssued();
         acknowledged = await this.profile.send(this.client, body,
-          AbortSignal.any([signal, AbortSignal.timeout(8000)])) === true;
+          AbortSignal.any([writeSignal, AbortSignal.timeout(8000)])) === true;
       } catch {
         // A lost response may still mean the controller accepted the command.
       }
+      if (superseded?.aborted) return 'superseded';
       let nextReadAt = this.now() + this.readbackIntervalMs;
-      while (!signal.aborted && this.now() - started < this.timeoutMs) {
-        const remaining = this.timeoutMs - (this.now() - started);
+      while (!signal.aborted && this.now() - started < timeoutMs) {
+        const remaining = timeoutMs - (this.now() - started);
         await pause(Math.min(Math.max(0, nextReadAt - this.now()), remaining));
-        if (signal.aborted || this.now() - started >= this.timeoutMs) break;
+        if (signal.aborted || this.now() - started >= timeoutMs) break;
         const readStarted = this.now();
         try {
           const result = await read();
@@ -275,9 +288,10 @@ class VerifiedControl {
           nextReadAt = Math.max(readStarted + this.readbackIntervalMs, this.now());
         }
       }
+      if (superseded?.aborted) return 'superseded';
       return unconfirmed(acknowledged ? 'no matching controller frame within 60 seconds' : 'command not confirmed within 60 seconds');
     } catch {
-      return unconfirmed('readback unavailable');
+      return superseded?.aborted ? 'superseded' : unconfirmed('readback unavailable');
     } finally {
       this.busy = false;
     }
