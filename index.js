@@ -144,38 +144,22 @@ class Platform {
 
   configureCwu(accessory, temperature) {
     const { hap } = this.api;
-    const S = hap.Service.HeaterCooler;
-    const existing = S && accessory.getService(S);
-    if (!this.cwu) {
-      if (existing) {
-        accessory.removeService(existing);
-        temperature.setHiddenService(false);
-        temperature.setPrimaryService(true);
-      }
-      return;
-    }
-    const service = existing ?? accessory.addService(S, 'CWU');
-    temperature.setHiddenService(true);
-    service.setPrimaryService(true);
+    const service = this.configureControlService(accessory, temperature, this.cwu, hap.Service.HeaterCooler, 'CWU');
+    if (!service) return;
     const C = hap.Characteristic;
     const temp = service.getCharacteristic(C.CurrentTemperature);
     temp.setProps({ minValue: 0, maxValue: 100, minStep: 0.01 });
     const active = service.getCharacteristic(C.Active);
     const current = service.getCharacteristic(C.CurrentHeaterCoolerState);
     const targetMode = service.getCharacteristic(C.TargetHeaterCoolerState);
-    targetMode.updateValue(C.TargetHeaterCoolerState.HEAT);
-    targetMode.setProps({ validValues: [C.TargetHeaterCoolerState.HEAT] });
+    this.bindFixedControlValue(targetMode, C.TargetHeaterCoolerState.HEAT);
     const threshold = service.getCharacteristic(C.HeatingThresholdTemperature);
-    threshold.value = null;
-    threshold.setProps({ minValue: this.ranges.cwu.min, maxValue: this.ranges.cwu.max, minStep: 0.1 });
-    for (const writable of [active, threshold]) {
-      writable.setProps({ perms: [...new Set([...writable.props.perms, hap.Perms.WRITE_RESPONSE])] });
-    }
+    this.bindControlTemperature(threshold, this.cwu, 'CWU', 'DHWTempCmd', this.ranges.cwu, targetCommand);
     const known = () => {
       const reading = this.cwu.current();
       if (modes.has(reading?.mode)) return reading;
     };
-    for (const [characteristic, get] of [
+    this.bindControlState(this.cwu, [active, current, threshold], [
       [temp, () => this.cwu.current()?.actual],
       [active, () => {
         const reading = known();
@@ -190,23 +174,10 @@ class Platform {
         const target = this.cwu.current()?.target;
         if (targetCommand(target, this.ranges.cwu)) return target;
       }],
-    ]) {
-      characteristic.getDefaultValue = () => null;
-      characteristic.value = null;
-      this.bindValue(characteristic, undefined, get, true);
-    }
-    targetMode.onGet(() => C.TargetHeaterCoolerState.HEAT);
-    targetMode.onSet(value => {
-      if (value !== C.TargetHeaterCoolerState.HEAT) throw this.controlUnavailable();
-    });
-    this.controlCharacteristics.set(this.cwu, [active, current, threshold]);
-    active.onSet(value => {
+    ]);
+    this.bindControlWrite(active, this.cwu, 'CWU', 'DHWMode', value => {
       if (value !== C.Active.ACTIVE && value !== C.Active.INACTIVE) throw this.controlUnavailable();
-      return this.setControl(this.cwu, 'CWU', 'DHWMode', value === C.Active.ACTIVE ? 'Still_On' : 'Stop', active);
-    });
-    threshold.onSet(value => {
-      if (!targetCommand(value, this.ranges.cwu)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
-      return this.setControl(this.cwu, 'CWU', 'DHWTempCmd', value, threshold);
+      return value === C.Active.ACTIVE ? 'Still_On' : 'Stop';
     });
     return service;
   }
@@ -232,26 +203,18 @@ class Platform {
     try {
       const outcome = await control.set(field, value);
       this.refresh();
-      if (responseCharacteristic) {
-        this.notifyControlReadback();
-        if (outcome === 'unconfirmed') {
-          this.controlReadbackUntil = performance.now() + 22000;
-          this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
-          throw this.controlUnavailable();
-        }
-        // HAP otherwise caches the value requested by Home. Return the actual
-        // readback even if the single retry reconciled to a different value.
-        const actual = this.channels.find(c => c.characteristic === responseCharacteristic)?.getValue();
-        if (actual === undefined) throw this.controlUnavailable();
-        this.controlReadbackUntil = performance.now() + 12000;
-        return actual;
-      }
-      if (outcome !== 'confirmed') {
-        this.log.warn?.(outcome === 'reconciled'
-          ? label + ' retry reconciled. Read the current controller value.'
-          : label + ' change unconfirmed.');
+      this.notifyControlReadback();
+      if (outcome !== 'confirmed' && outcome !== 'reconciled') {
+        this.controlReadbackUntil = performance.now() + 22000;
+        this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
         throw this.controlUnavailable();
       }
+      // HAP otherwise caches the value requested by Home. Return the actual
+      // readback even if the single retry reconciled to a different value.
+      const actual = this.channels.find(c => c.characteristic === responseCharacteristic)?.getValue();
+      if (actual === undefined) throw this.controlUnavailable();
+      this.controlReadbackUntil = performance.now() + 12000;
+      return actual;
     } finally {
       this.activeControl = undefined;
       this.writeInProgress = false;
@@ -281,10 +244,8 @@ class Platform {
     this.controlNotifyTimer.unref?.();
   }
 
-  configureRoomThermostat(accessory, temperature, control, range, label, field, name) {
-    const { hap } = this.api;
-    const S = hap.Service.Thermostat;
-    const existing = S && accessory.getService(S);
+  configureControlService(accessory, temperature, control, type, name) {
+    const existing = type && accessory.getService(type);
     if (!control) {
       if (existing) {
         accessory.removeService(existing);
@@ -293,35 +254,61 @@ class Platform {
       }
       return;
     }
-    const service = existing ?? accessory.addService(S, name);
+    const service = existing ?? accessory.addService(type, name);
     temperature.setHiddenService(true);
     service.setPrimaryService(true);
+    return service;
+  }
+
+  bindFixedControlValue(characteristic, expected, setValidValues = true) {
+    if (setValidValues) {
+      characteristic.updateValue(expected);
+      characteristic.setProps({ validValues: [expected] });
+    }
+    characteristic.onGet(() => expected);
+    characteristic.onSet(value => {
+      if (value !== expected) throw this.controlUnavailable();
+    });
+  }
+
+  bindControlWrite(characteristic, control, label, field, mapValue) {
+    const { hap } = this.api;
+    characteristic.setProps({ perms: [...new Set([...characteristic.props.perms, hap.Perms.WRITE_RESPONSE])] });
+    characteristic.onSet(value => this.setControl(control, label, field, mapValue(value), characteristic));
+  }
+
+  bindControlTemperature(characteristic, control, label, field, range, encode) {
+    const { hap } = this.api;
+    characteristic.value = null;
+    characteristic.setProps({ minValue: range.min, maxValue: range.max, minStep: 0.1 });
+    this.bindControlWrite(characteristic, control, label, field, value => {
+      if (!encode(value, range)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
+      return value;
+    });
+  }
+
+  bindControlState(control, notifications, readings) {
+    this.controlCharacteristics.set(control, notifications);
+    for (const [characteristic, get] of readings) {
+      characteristic.getDefaultValue = () => null;
+      characteristic.value = null;
+      this.bindValue(characteristic, undefined, get, true);
+    }
+  }
+
+  configureRoomThermostat(accessory, temperature, control, range, label, field, name) {
+    const { hap } = this.api;
+    const service = this.configureControlService(accessory, temperature, control, hap.Service.Thermostat, name);
+    if (!service) return;
     const C = hap.Characteristic;
     const current = service.getCharacteristic(C.CurrentTemperature);
     current.setProps({ minValue: -20, maxValue: 65, minStep: 0.01 });
     const target = service.getCharacteristic(C.TargetTemperature);
-    target.value = null;
-    target.setProps({ minValue: range.min, maxValue: range.max, minStep: 0.1,
-      perms: [...new Set([...target.props.perms, hap.Perms.WRITE_RESPONSE])] });
-    const mode = service.getCharacteristic(C.TargetHeatingCoolingState);
-    mode.updateValue(C.TargetHeatingCoolingState.HEAT);
-    mode.setProps({ validValues: [C.TargetHeatingCoolingState.HEAT] });
-    mode.onGet(() => C.TargetHeatingCoolingState.HEAT);
-    mode.onSet(value => {
-      if (value !== C.TargetHeatingCoolingState.HEAT) throw this.controlUnavailable();
-    });
-    const units = service.getCharacteristic(C.TemperatureDisplayUnits);
-    units.onGet(() => C.TemperatureDisplayUnits.CELSIUS);
-    units.onSet(value => {
-      if (value !== C.TemperatureDisplayUnits.CELSIUS) throw this.controlUnavailable();
-    });
-    target.onSet(value => {
-      if (!comfortCommand(value, range)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
-      return this.setControl(control, label, field, value, target);
-    });
+    this.bindControlTemperature(target, control, label, field, range, comfortCommand);
+    this.bindFixedControlValue(service.getCharacteristic(C.TargetHeatingCoolingState), C.TargetHeatingCoolingState.HEAT);
+    this.bindFixedControlValue(service.getCharacteristic(C.TemperatureDisplayUnits), C.TemperatureDisplayUnits.CELSIUS, false);
     const heatingState = service.getCharacteristic(C.CurrentHeatingCoolingState);
-    this.controlCharacteristics.set(control, [target, heatingState]);
-    for (const [characteristic, get] of [
+    this.bindControlState(control, [target, heatingState], [
       [current, () => control.current()?.actual ?? this.readings.get(label === 'CO2' ? 'CH2RoomTempAct' : 'CH1RoomTempAct', performance.now())],
       [target, () => {
         const state = control.current();
@@ -331,11 +318,7 @@ class Platform {
         const state = control.current();
         if (state?.pump !== undefined) return state.pump ? C.CurrentHeatingCoolingState.HEAT : C.CurrentHeatingCoolingState.OFF;
       }],
-    ]) {
-      characteristic.getDefaultValue = () => null;
-      characteristic.value = null;
-      this.bindValue(characteristic, undefined, get, true);
-    }
+    ]);
     return service;
   }
 

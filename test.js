@@ -464,10 +464,11 @@ test('invalid explicit files never fall back or make a network request', async t
   assert.equal(calls, 0);
 });
 
-test('room thermostat write replies expose only verified readback and reconcile after the HAP write', async () => {
+test('all thermostat write replies expose only verified readback and reconcile after the HAP write', async () => {
   let Platform;
   require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
-  const C = {CurrentTemperature:'current',TargetTemperature:'target',
+  const C = {CurrentTemperature:'current',TargetTemperature:'target',HeatingThresholdTemperature:'threshold',
+    Active:{ACTIVE:1,INACTIVE:0},CurrentHeaterCoolerState:{INACTIVE:0,IDLE:1,HEATING:2},TargetHeaterCoolerState:{HEAT:1},
     TargetHeatingCoolingState:{HEAT:1},CurrentHeatingCoolingState:{HEAT:1,OFF:0},TemperatureDisplayUnits:{CELSIUS:0}};
   const events = [];
   const warnings = [];
@@ -478,23 +479,32 @@ test('room thermostat write replies expose only verified readback and reconcile 
       updateValue(value){this.value=value;},sendEventNotification(value){events.push([key,value]);}});
     return chars.get(key);
   }};
-  const api = {on(){},hap:{Service:{Thermostat:'thermostat'},Characteristic:C,Perms:{WRITE_RESPONSE:'wr'},
+  const api = {on(){},hap:{Service:{Thermostat:'thermostat',HeaterCooler:'heatercooler'},Characteristic:C,Perms:{WRITE_RESPONSE:'wr'},
     HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed',INVALID_VALUE_IN_REQUEST:'invalid'}}};
-  for (const [label,field] of [['CO1','CH1RoomTempCom'],['CO2','C113']]) {
+  for (const [label,field] of [['CO1','CH1RoomTempCom'],['CO2','C113'],['CWU','DHWTempCmd']]) {
     chars.clear(); events.length=0; warnings.length=0;
     const platform = new Platform({warn:message=>warnings.push(message)},{controllerId:'fixture'},api);
-    let target=21; let result='reconciled';
+    let target=21; let result='reconciled'; let mode='Stop';
     let complete;
     const received = [];
-    const control={current:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active'}),
+    const control={current:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active',mode}),
       reason:'no fresh confirming controller frame',async set(key,value){
         received.push([key,value]);
         await new Promise(resolve=>{complete=resolve;});
-        if(result==='reconciled')target=22;
+        if(result==='reconciled') {
+          if(key==='DHWMode')mode=value;
+          else target=value;
+        }
         return result;
       }};
-    platform.configureRoomThermostat({getService:()=>service},{setHiddenService(){}},control,{min:7,max:30},label,field,label);
-    const characteristic = chars.get(C.TargetTemperature);
+    const accessory={getService:()=>service};
+    const temp={setHiddenService(){}};
+    if(label==='CWU') {
+      platform.cwu=control;
+      platform.configureCwu(accessory,temp);
+    } else platform.configureRoomThermostat(accessory,temp,control,{min:7,max:30},label,field,label);
+    const targetKey = label==='CWU' ? C.HeatingThresholdTemperature : C.TargetTemperature;
+    const characteristic = chars.get(targetKey);
     assert.ok(characteristic.props.perms.includes('wr'));
     platform.refresh();
     assert.equal(characteristic.get(),21);
@@ -506,7 +516,7 @@ test('room thermostat write replies expose only verified readback and reconcile 
     assert.equal(chars.get(C.CurrentTemperature).get(),20);
     await new Promise(resolve=>setTimeout(resolve,300));
     assert.equal(readSettled,false);
-    assert.ok(!events.some(([key])=>key===C.TargetTemperature));
+    assert.ok(!events.some(([key])=>key===targetKey));
     // A snapshot changes while the write is still being verified.
     target=21.5;
     platform.refresh();
@@ -518,7 +528,7 @@ test('room thermostat write replies expose only verified readback and reconcile 
     assert.deepEqual(received,[[field,22]]);
     clearTimeout(platform.next);
     await new Promise(resolve=>setTimeout(resolve,300));
-    assert.ok(events.some(([key,value])=>key===C.TargetTemperature&&value===22));
+    assert.ok(events.some(([key,value])=>key===targetKey&&value===22));
     result='unconfirmed';
     const failing = characteristic.set(23);
     const readOnFailure = Promise.resolve(characteristic.get());
@@ -527,6 +537,21 @@ test('room thermostat write replies expose only verified readback and reconcile 
     assert.equal(await readOnFailure,22);
     assert.equal(characteristic.get(),22);
     assert.ok(warnings.some(message=>message.includes(label)&&message.includes('no fresh confirming')));
+    if(label==='CWU') {
+      assert.equal(chars.get(C.Active).get(),C.Active.INACTIVE);
+      assert.equal(mode,'Stop');
+      assert.throws(()=>characteristic.set(99),/invalid/);
+      assert.throws(()=>chars.get(C.Active).set(2),/unconfirmed/);
+      result='reconciled';
+      const enabling=chars.get(C.Active).set(C.Active.ACTIVE);
+      const pendingMode=Promise.resolve(chars.get(C.Active).get());
+      complete();
+      assert.equal(await enabling,C.Active.ACTIVE);
+      assert.equal(await pendingMode,C.Active.ACTIVE);
+      assert.equal(mode,'Still_On');
+      assert.equal(target,22);
+      assert.deepEqual(received,[[field,22],[field,23],['DHWMode','Still_On']]);
+    }
     clearTimeout(platform.next);clearTimeout(platform.controlNotifyTimer);
   }
 });

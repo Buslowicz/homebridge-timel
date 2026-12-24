@@ -377,9 +377,9 @@ test('room thermostats still require an acknowledged write and a fresh unchanged
   }
 });
 
-test('CO1 and CO2 wait through an unchanged post-retry frame without a third command', async () => {
+test('all controls wait through an unchanged post-retry frame without a third command', async () => {
   const co2={C108:'1840',C112:'1',C113:'1970',C116:'2',CH2Mode:'Active'};
-  for (const [Control,data,field] of [[Co1,room,'CH1RoomTempCom'],[Co2,co2,'C113']]) {
+  for (const [Control,data,field] of [[Co1,room,'CH1RoomTempCom'],[Co2,co2,'C113'],[Cwu,base,'DHWTempCmd']]) {
     const change = {[field]:'2200'};
     const delayed=setup([sample(1,data),sample(3,data),sample(5,data),sample(6,{...data,...change})],[],Control);
     delayed.prime(data);
@@ -392,4 +392,29 @@ test('CO1 and CO2 wait through an unchanged post-retry frame without a third com
     assert.equal(unchanged.cwu.current().target,Number(data[field])/100);
     assert.deepEqual(unchanged.posts,[change,change]);
   }
+});
+
+test('shared transport guard allows only each enabled profile’s exact field and encoding', async () => {
+  const requests=[];
+  const request = async (url, opts) => {
+    requests.push({url,...opts});
+    return Response.json(url.endsWith('/login') ? { token:'fixture' } : base);
+  };
+  const env={TIMEL_EMAIL:'fixture@example.invalid',TIMEL_PASSWORD:'fixture'};
+  const client=new TimelClient(device,env,request,undefined,true,true,temperatureRanges(),true);
+  await client.read();
+  const commands=[['postCwu',{DHWTempCmd:'4850'}],['postCo1',{CH1RoomTempCom:'2150'}],['postCo2',{C113:'1970'}]];
+  for(const [method,body] of commands) {
+    assert.equal(await client[method](body),true);
+    for(const [other,foreign] of commands) if(other!==method) await assert.rejects(client[method](foreign));
+    const [field]=Object.keys(body);
+    for(const invalid of [{[field]:Number(body[field])},{[field]:`0${body[field]}`},{...body,DHWMode:'Stop'},null]) {
+      await assert.rejects(client[method](invalid));
+    }
+  }
+  assert.equal(await client.postCwu({DHWMode:'Stop'}),true);
+  await assert.rejects(client.postCo1({DHWMode:'Stop'}));
+  await assert.rejects(client.postCo2({DHWMode:'Stop'}));
+  assert.deepEqual(requests.filter(r=>r.method==='POST'&&!r.url.endsWith('/login')).map(r=>JSON.parse(r.body)),
+    [...commands.map(([,body])=>body),{DHWMode:'Stop'}]);
 });

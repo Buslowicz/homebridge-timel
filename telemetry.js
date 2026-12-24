@@ -2,7 +2,7 @@
 
 const { constants } = require('node:fs');
 const { open } = require('node:fs/promises');
-const { targetCommand, comfortCommand, comfortField, co2ComfortField } = require('./cwu');
+const { validControlBody } = require('./cwu');
 const { isAbsolute } = require('node:path');
 
 const maxCredentialsBytes = 4096;
@@ -229,27 +229,19 @@ class TimelClient {
   }
 
   async postCwu(body, signal) {
-    const keys = Object.keys(body);
-    const validMode = keys[0] === 'DHWMode' && ['Stop', 'Still_On'].includes(body.DHWMode);
-    const validTarget = keys[0] === 'DHWTempCmd' && typeof body.DHWTempCmd === 'string' &&
-      targetCommand(Number(body.DHWTempCmd) / 100, this.#ranges?.cwu) === body.DHWTempCmd;
-    if (!this.#cwuEnabled || !this.#token || keys.length !== 1 || !(validMode || validTarget)) {
-      throw Error('CWU write unavailable');
-    }
-    return this.#postControl(body, signal);
+    return this.#postValidatedControl(body, signal, 'CWU', this.#ranges?.cwu, this.#cwuEnabled);
   }
 
   async postCo1(body, signal) {
-    return this.#postRoomControl(body, signal, comfortField, this.#ranges?.co1, this.#co1Enabled, 'CO1');
+    return this.#postValidatedControl(body, signal, 'CO1', this.#ranges?.co1, this.#co1Enabled);
   }
 
   async postCo2(body, signal) {
-    return this.#postRoomControl(body, signal, co2ComfortField, this.#ranges?.co2, this.#co2Enabled, 'CO2');
+    return this.#postValidatedControl(body, signal, 'CO2', this.#ranges?.co2, this.#co2Enabled);
   }
 
-  async #postRoomControl(body, signal, field, range, enabled, label) {
-    if (!enabled || !this.#token || Object.keys(body).length !== 1 ||
-        typeof body[field] !== 'string' || comfortCommand(Number(body[field]) / 100, range) !== body[field]) {
+  async #postValidatedControl(body, signal, label, range, enabled) {
+    if (!enabled || !this.#token || !validControlBody(label, body, range)) {
       throw Error(`${label} write unavailable`);
     }
     return this.#postControl(body, signal);

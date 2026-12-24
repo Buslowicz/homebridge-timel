@@ -33,6 +33,7 @@ function temperatureRanges(config = {}, warn) {
   };
 }
 const cwuProfile = {
+  timing: { duplicateAge: 12000, timeoutMs: 8500 },
   same: (a, b) => a.mode === b.mode && a.target === b.target,
   canWrite: ({ mode }) => modes.has(mode),
   matches: (actual, expected, field) => field === 'DHWMode' ? actual.mode === expected.mode : actual.target === expected.target,
@@ -47,6 +48,7 @@ const cwuProfile = {
 };
 function roomProfile(targetField, transport, roomFields) {
   return {
+    timing: { duplicateAge: 5000, timeoutMs: 7500 },
     same: (a, b) => a.roomMode === b.roomMode && a.circuit === b.circuit && a.target === b.target,
     matches: (actual, expected) => actual.circuit === expected.circuit && actual.roomMode === expected.roomMode && actual.target === expected.target,
     canWrite: ({ roomMode, circuit, actual }) => circuit === 'Active' && roomMode === 'Comfort' && actual !== undefined,
@@ -76,6 +78,18 @@ const co2Profile = roomProfile(co2ComfortField, 'postCo2', frame => {
     (frame.CH2RoomMode == null || frame.CH2RoomMode === 'Comfort') ? 'Comfort' : 'Other';
   return { raw: frame.C108 ?? frame.CH2RoomTempAct, roomMode, circuit, pumpIndex: 11 };
 });
+const controlProfiles = Object.freeze({ CWU: cwuProfile, CO1: co1Profile, CO2: co2Profile });
+
+function validControlBody(label, body, range) {
+  if (!Object.hasOwn(controlProfiles, label) || !body || typeof body !== 'object') return false;
+  const keys = Object.keys(body);
+  if (keys.length !== 1) return false;
+  const [field] = keys;
+  const raw = body[field];
+  if (typeof raw !== 'string') return false;
+  const value = field === 'DHWMode' ? raw : Number(raw) / 100;
+  return controlProfiles[label].command(field, value, range)?.[field] === raw;
+}
 const controllerReadMax = cwuBounds.max;
 const maxAge = 45_000;
 const modes = new Set(['Stop', 'Still_On']);
@@ -127,7 +141,7 @@ class VerifiedControl {
   reason;
 
   constructor(client, device, profile, range, { now = () => performance.now(), wait = sleep,
-    settleMs = 1600, timeoutMs = (profile === cwuProfile ? 8500 : 7500) } = {}) {
+    settleMs = 1600, timeoutMs = profile.timing.timeoutMs } = {}) {
     Object.assign(this, { client, device, profile, range, now, wait, settleMs, timeoutMs });
     this.shutdown = new AbortController();
   }
@@ -197,7 +211,7 @@ class VerifiedControl {
       let preflight = await read();
       // A repeated cloud snapshot may be older than the preflight window.
       // Wait briefly for a new frame rather than send against stale data.
-      const duplicateAge = this.profile === cwuProfile ? 12000 : 5000;
+      const { duplicateAge } = this.profile.timing;
       while (preflight === 'duplicate' && this.current() &&
           this.now() - this.current().received > duplicateAge &&
           !this.conflict && !signal.aborted && this.now() - started < 2000) {
@@ -231,9 +245,9 @@ class VerifiedControl {
             continue;
           }
           if (retried) {
-            // A room controller can publish another unchanged frame before
+            // The controller can publish another unchanged frame before
             // applying the retry. Keep reading within the existing deadline.
-            if (this.profile.roomFields && this.profile.same(actual, baseline) && !this.conflict) {
+            if (this.profile.same(actual, baseline) && !this.conflict) {
               await pause(400);
               continue;
             }
@@ -278,4 +292,4 @@ class Co2 extends VerifiedControl {
   constructor(client, device, options) { super(client, device, co2Profile, options?.range ?? defaultCo1Range, options); }
 }
 
-module.exports = { Cwu, Co1, Co2, co2ComfortField, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges };
+module.exports = { Cwu, Co1, Co2, co2ComfortField, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges, validControlBody };

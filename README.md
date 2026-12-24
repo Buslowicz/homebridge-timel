@@ -157,7 +157,7 @@ only been tested with simulated controller responses. A write requires fresh
 `SkzpData` from the supported controller. The plugin ignores `DataToSend`
 and `DataSent` and only retries once, when an acknowledged write is followed
 by a fresh full reading showing the exact old setting. After the retry it
-shows the controller's actual reading, never an optimistic value. CO1 and CO2
+shows the controller's actual reading, never an optimistic value. All three controls
 continue reading through unchanged post-retry snapshots within the original
 deadline without sending a third command. CWU, CO1
 and CO2 return the verified value to HomeKit and send a fresh state event
