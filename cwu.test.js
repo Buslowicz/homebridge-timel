@@ -376,3 +376,20 @@ test('room thermostats still require an acknowledged write and a fresh unchanged
     assert.deepEqual(duplicates.posts,[change]);
   }
 });
+
+test('CO1 and CO2 wait through an unchanged post-retry frame without a third command', async () => {
+  const co2={C108:'1840',C112:'1',C113:'1970',C116:'2',CH2Mode:'Active'};
+  for (const [Control,data,field] of [[Co1,room,'CH1RoomTempCom'],[Co2,co2,'C113']]) {
+    const change = {[field]:'2200'};
+    const delayed=setup([sample(1,data),sample(3,data),sample(5,data),sample(6,{...data,...change})],[],Control);
+    delayed.prime(data);
+    assert.equal(await delayed.cwu.set(field,22),'reconciled');
+    assert.equal(delayed.cwu.current().target,22);
+    assert.deepEqual(delayed.posts,[change,change]);
+    const unchanged=setup([sample(1,data),sample(3,data),sample(5,data),...Array.from({length:20},()=>sample(5,data))],[],Control);
+    unchanged.prime(data);
+    assert.equal(await unchanged.cwu.set(field,22),'unconfirmed');
+    assert.equal(unchanged.cwu.current().target,Number(data[field])/100);
+    assert.deepEqual(unchanged.posts,[change,change]);
+  }
+});

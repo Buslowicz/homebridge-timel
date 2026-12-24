@@ -157,9 +157,13 @@ only been tested with simulated controller responses. A write requires fresh
 `SkzpData` from the supported controller. The plugin ignores `DataToSend`
 and `DataSent` and only retries once, when an acknowledged write is followed
 by a fresh full reading showing the exact old setting. After the retry it
-shows the controller's actual reading, never an optimistic value. CWU, CO1
+shows the controller's actual reading, never an optimistic value. CO1 and CO2
+continue reading through unchanged post-retry snapshots within the original
+deadline without sending a third command. CWU, CO1
 and CO2 return the verified value to HomeKit and send a fresh state event
-after Apple's write response. If readback does not arrive in time, the bridge
+after Apple's write response. A concurrent read of the setting being written
+waits for verification rather than returning an intermediate old setpoint;
+other sensor reads are not delayed. If readback does not arrive in time, the bridge
 continues checking briefly without sending extra commands. A stale duplicate
 preflight can wait briefly for a fresh frame, but does not permit a write. Conflicting
 commands, ambiguous writes, and stale readings don't authorize a repeat.

@@ -240,17 +240,17 @@ class TimelClient {
   }
 
   async postCo1(body, signal) {
-    if (!this.#co1Enabled || !this.#token || Object.keys(body).length !== 1 ||
-        typeof body[comfortField] !== 'string' || comfortCommand(Number(body[comfortField]) / 100, this.#ranges?.co1) !== body[comfortField]) {
-      throw Error('CO1 write unavailable');
-    }
-    return this.#postControl(body, signal);
+    return this.#postRoomControl(body, signal, comfortField, this.#ranges?.co1, this.#co1Enabled, 'CO1');
   }
 
   async postCo2(body, signal) {
-    if (!this.#co2Enabled || !this.#token || Object.keys(body).length !== 1 ||
-        typeof body[co2ComfortField] !== 'string' || comfortCommand(Number(body[co2ComfortField]) / 100, this.#ranges?.co2) !== body[co2ComfortField]) {
-      throw Error('CO2 write unavailable');
+    return this.#postRoomControl(body, signal, co2ComfortField, this.#ranges?.co2, this.#co2Enabled, 'CO2');
+  }
+
+  async #postRoomControl(body, signal, field, range, enabled, label) {
+    if (!enabled || !this.#token || Object.keys(body).length !== 1 ||
+        typeof body[field] !== 'string' || comfortCommand(Number(body[field]) / 100, range) !== body[field]) {
+      throw Error(`${label} write unavailable`);
     }
     return this.#postControl(body, signal);
   }

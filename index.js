@@ -31,6 +31,7 @@ class Platform {
   polling = false;
   controlReadbackUntil = 0;
   controlCharacteristics = new Map();
+  pendingWrite;
 
   constructor(log, config, api) {
     Object.assign(this, { log, config, api });
@@ -225,6 +226,9 @@ class Platform {
     this.writeInProgress = true;
     this.activeControl = control;
     this.writeRevision++;
+    let finishReadback;
+    this.pendingWrite = { characteristic: responseCharacteristic,
+      done: new Promise(resolve => { finishReadback = resolve; }) };
     try {
       const outcome = await control.set(field, value);
       this.refresh();
@@ -251,6 +255,9 @@ class Platform {
     } finally {
       this.activeControl = undefined;
       this.writeInProgress = false;
+      this.pendingWrite = undefined;
+      finishReadback();
+      this.refresh();
       if (this.controlReadbackUntil > performance.now() && !this.polling && !this.stopped) {
         clearTimeout(this.next);
         this.next = setTimeout(() => void this.poll(), 750);
@@ -264,6 +271,7 @@ class Platform {
     this.controlNotifyTimer = setTimeout(() => {
       if (this.stopped) return;
       for (const characteristic of [...this.controlCharacteristics.values()].flat()) {
+        if (this.pendingWrite?.characteristic === characteristic) continue;
         const channel = this.channels.find(c => c.characteristic === characteristic);
         const value = channel?.getValue();
         // Force an event after HomeKit finishes processing the write reply.
@@ -314,7 +322,7 @@ class Platform {
     const heatingState = service.getCharacteristic(C.CurrentHeatingCoolingState);
     this.controlCharacteristics.set(control, [target, heatingState]);
     for (const [characteristic, get] of [
-      [current, () => control.current()?.actual ?? (label === 'CO2' ? this.readings.get('CH2RoomTempAct', performance.now()) : undefined)],
+      [current, () => control.current()?.actual ?? this.readings.get(label === 'CO2' ? 'CH2RoomTempAct' : 'CH1RoomTempAct', performance.now())],
       [target, () => {
         const state = control.current();
         if (state?.roomMode === 'Comfort' && state.circuit === 'Active' && comfortCommand(state.target, range)) return state.target;
@@ -416,10 +424,17 @@ class Platform {
 
   bindValue(characteristic, fault, getValue, clearWhenUnavailable) {
     const { HapStatusError, HAPStatus } = this.api.hap;
-    characteristic.onGet(() => {
+    const read = () => {
       const value = getValue();
       if (value === undefined) throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
       return value;
+    };
+    characteristic.onGet(() => {
+      // Do not feed HomeKit the old setpoint while it awaits a verified write.
+      // Reads of other characteristics remain independent and never wait.
+      const pending = this.pendingWrite;
+      if (pending?.characteristic === characteristic) return pending.done.then(read);
+      return read();
     });
     fault?.onGet(() => Number(getValue() === undefined));
     this.channels.push({ characteristic, fault, getValue, clearWhenUnavailable, previous: null });
@@ -427,6 +442,7 @@ class Platform {
 
   refresh() {
     for (const channel of this.channels) {
+      if (this.pendingWrite?.characteristic === channel.characteristic) continue;
       const value = channel.getValue();
       if (value === channel.previous) continue;
       channel.previous = value;

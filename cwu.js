@@ -45,21 +45,37 @@ const cwuProfile = {
     (baseline.target < range.min || baseline.target > range.max)),
   send: (client, body, signal) => client.postCwu(body, signal),
 };
-const co1Profile = {
-  same: (a, b) => a.roomMode === b.roomMode && a.circuit === b.circuit && a.target === b.target,
-  matches: (actual, expected) => actual.circuit === expected.circuit && actual.roomMode === expected.roomMode && actual.target === expected.target,
-  canWrite: ({ roomMode, circuit, actual }) => circuit === 'Active' && roomMode === 'Comfort' && actual !== undefined,
-  command: (field, value, range) => field === comfortField && comfortCommand(value, range) ? { [comfortField]: comfortCommand(value, range) } : undefined,
-  expected: (baseline, _field, value) => ({ ...baseline, target: value }),
-  allowed: () => true,
-  send: (client, body, signal) => client.postCo1(body, signal),
-};
-const co2Profile = {
-  ...co1Profile,
-  command: (field, value, range) => field === co2ComfortField && comfortCommand(value, range)
-    ? { [co2ComfortField]: comfortCommand(value, range) } : undefined,
-  send: (client, body, signal) => client.postCo2(body, signal),
-};
+function roomProfile(targetField, transport, roomFields) {
+  return {
+    same: (a, b) => a.roomMode === b.roomMode && a.circuit === b.circuit && a.target === b.target,
+    matches: (actual, expected) => actual.circuit === expected.circuit && actual.roomMode === expected.roomMode && actual.target === expected.target,
+    canWrite: ({ roomMode, circuit, actual }) => circuit === 'Active' && roomMode === 'Comfort' && actual !== undefined,
+    command(field, value, range) {
+      if (field !== targetField) return;
+      const encoded = comfortCommand(value, range);
+      if (encoded) return { [targetField]: encoded };
+    },
+    expected: (baseline, _field, value) => ({ ...baseline, target: value }),
+    allowed: () => true,
+    send: (client, body, signal) => client[transport](body, signal),
+    targetField,
+    roomFields,
+  };
+}
+const co1Profile = roomProfile(comfortField, 'postCo1', frame => {
+  // The official web UI chooses the legacy alias only when C013 is absent.
+  if (frame.C013 != null || typeof frame.CH1Mode !== 'string' || typeof frame.CH1RoomMode !== 'string') return;
+  return { raw: frame.CH1RoomTempAct, roomMode: frame.CH1RoomMode, circuit: frame.CH1Mode, pumpIndex: 10 };
+});
+const co2Profile = roomProfile(co2ComfortField, 'postCo2', frame => {
+  // The Timel panel writes C113 for CO2. Do not guess a writable legacy alias.
+  const circuit = (frame.C112 != null || frame.CH2Mode != null) &&
+    (frame.C112 == null || ['1','Active'].includes(String(frame.C112))) &&
+    (frame.CH2Mode == null || frame.CH2Mode === 'Active') ? 'Active' : 'Other';
+  const roomMode = ['2','Comfort'].includes(String(frame.C116)) &&
+    (frame.CH2RoomMode == null || frame.CH2RoomMode === 'Comfort') ? 'Comfort' : 'Other';
+  return { raw: frame.C108 ?? frame.CH2RoomTempAct, roomMode, circuit, pumpIndex: 11 };
+});
 const controllerReadMax = cwuBounds.max;
 const maxAge = 45_000;
 const modes = new Set(['Stop', 'Still_On']);
@@ -84,29 +100,15 @@ function parseFrame(frame, device, profile) {
   // Leave status unknown if the shape differs from the SKZP-02S frame.
   const status = typeof frame.DevStatus === 'string' && /^[A-Z]{3}\d{6}[01]{5}$/.test(frame.DevStatus)
     ? frame.DevStatus : undefined;
-  if (profile === co2Profile) {
-    // The Timel panel writes C113 for CO2. Do not guess a writable legacy alias.
-    if (!number(frame[co2ComfortField], minComfort * 100, 5000)) return;
-    const raw = frame.C108 ?? frame.CH2RoomTempAct;
+  if (profile.roomFields) {
+    const fields = profile.roomFields(frame);
+    const rawTarget = frame[profile.targetField];
+    if (!fields || !number(rawTarget, minComfort * 100, 5000)) return;
+    const { raw, roomMode, circuit, pumpIndex } = fields;
     const actual = typeof raw === 'string' && /^-?\d{1,5}$/.test(raw) && Number(raw) >= -2000 && Number(raw) <= 6500
       ? Number(raw) / 100 : undefined;
-    const circuit = (frame.C112 != null || frame.CH2Mode != null) &&
-      (frame.C112 == null || ['1','Active'].includes(String(frame.C112))) &&
-      (frame.CH2Mode == null || frame.CH2Mode === 'Active') ? 'Active' : 'Other';
-    const roomMode = ['2','Comfort'].includes(String(frame.C116)) &&
-      (frame.CH2RoomMode == null || frame.CH2RoomMode === 'Comfort') ? 'Comfort' : 'Other';
-    return { ...moment, actual, target: Number(frame[co2ComfortField]) / 100, roomMode, circuit,
-      pump: status ? status[11] === '1' : undefined };
-  }
-  if (profile === co1Profile) {
-    // The official web UI chooses the legacy alias only when C013 is absent.
-    if (frame.C013 != null || !number(frame.CH1RoomTempCom, minComfort * 100, 5000) ||
-        typeof frame.CH1Mode !== 'string' || typeof frame.CH1RoomMode !== 'string') return;
-    const raw = frame.CH1RoomTempAct;
-    const actual = typeof raw === 'string' && /^-?\d{1,5}$/.test(raw) && Number(raw) >= -2000 && Number(raw) <= 6500
-      ? Number(raw) / 100 : undefined;
-    return { ...moment, actual, target: Number(frame.CH1RoomTempCom) / 100,
-      roomMode: frame.CH1RoomMode, circuit: frame.CH1Mode, pump: status ? status[10] === "1" : undefined };
+    return { ...moment, actual, target: Number(rawTarget) / 100, roomMode, circuit,
+      pump: status ? status[pumpIndex] === '1' : undefined };
   }
   if (typeof frame.DHWMode !== 'string' || !/^[A-Za-z_0-9]{1,24}$/.test(frame.DHWMode) ||
       !number(frame.DHWTempCmd, minTarget * 100, controllerReadMax * 100) ||
@@ -228,7 +230,15 @@ class VerifiedControl {
             await pause(400);
             continue;
           }
-          if (retried) return 'reconciled';
+          if (retried) {
+            // A room controller can publish another unchanged frame before
+            // applying the retry. Keep reading within the existing deadline.
+            if (this.profile.roomFields && this.profile.same(actual, baseline) && !this.conflict) {
+              await pause(400);
+              continue;
+            }
+            return 'reconciled';
+          }
           if (this.profile.matches(actual, expected, field)) return 'confirmed';
           if (!this.profile.same(actual, baseline)) return unconfirmed('controller reported a different setting');
           if (!eligible || this.conflict || signal.aborted) return unconfirmed('safe retry not authorized by the readback');
