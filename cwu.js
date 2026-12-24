@@ -33,7 +33,7 @@ function temperatureRanges(config = {}, warn) {
   };
 }
 const cwuProfile = {
-  timing: { duplicateAge: 12000, timeoutMs: 8500 },
+  timing: { duplicateAge: 12000 },
   same: (a, b) => a.mode === b.mode && a.target === b.target,
   canWrite: ({ mode }) => modes.has(mode),
   matches: (actual, expected, field) => field === 'DHWMode' ? actual.mode === expected.mode : actual.target === expected.target,
@@ -48,7 +48,7 @@ const cwuProfile = {
 };
 function roomProfile(targetField, transport, roomFields) {
   return {
-    timing: { duplicateAge: 5000, timeoutMs: 7500 },
+    timing: { duplicateAge: 5000 },
     same: (a, b) => a.roomMode === b.roomMode && a.circuit === b.circuit && a.target === b.target,
     matches: (actual, expected) => actual.circuit === expected.circuit && actual.roomMode === expected.roomMode && actual.target === expected.target,
     canWrite: ({ roomMode, circuit, actual }) => circuit === 'Active' && roomMode === 'Comfort' && actual !== undefined,
@@ -136,13 +136,11 @@ class VerifiedControl {
   anchor;
   verified;
   busy = false;
-  revision = 0;
-  conflict = false;
   reason;
 
   constructor(client, device, profile, range, { now = () => performance.now(), wait = sleep,
-    settleMs = 1600, timeoutMs = profile.timing.timeoutMs } = {}) {
-    Object.assign(this, { client, device, profile, range, now, wait, settleMs, timeoutMs });
+    readbackIntervalMs = 5000, timeoutMs = 60000 } = {}) {
+    Object.assign(this, { client, device, profile, range, now, wait, readbackIntervalMs, timeoutMs });
     this.shutdown = new AbortController();
   }
 
@@ -179,99 +177,80 @@ class VerifiedControl {
     if (this.verified && this.now() - this.verified.received < maxAge) return this.verified;
   }
 
-  async set(field, value) {
+  canSet(field, value) {
+    const baseline = this.current();
+    return !this.busy && !this.shutdown.signal.aborted && baseline &&
+      this.profile.command(field, value, this.range) && this.profile.canWrite(baseline) &&
+      this.profile.allowed(baseline, field, value, this.range);
+  }
+
+  async set(field, value, onFrame = () => {}) {
     const unconfirmed = reason => {
       this.reason = reason;
       return 'unconfirmed';
     };
-    if (this.busy) {
-      this.conflict = true;
-      return unconfirmed('another command is in progress');
-    }
+    if (!this.canSet(field, value)) return unconfirmed('no verified supported setting or another command is in progress');
     this.reason = undefined;
-    const body = this.profile.command(field, value, this.range);
-    if (!body) return unconfirmed('setpoint is outside the configured range or unsupported');
-    if (!this.current() || this.shutdown.signal.aborted) return unconfirmed('no verified controller reading');
     this.busy = true;
-    this.revision++;
-    this.conflict = false;
     const started = this.now();
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.timeoutMs)]);
-    const read = async () => this.observe(await this.client.read({ signal, recoverAuth: false }));
-    const pause = async ms => this.wait(ms, undefined, { signal });
-    let issuedAt;
-    let issuedAgainst;
-    let acknowledged = false;
-    const post = async () => {
-      issuedAt = this.now();
-      issuedAgainst = this.current();
-      try { return await this.profile.send(this.client, body, signal) === true; } catch { return false; }
+    const read = async () => {
+      // Bound each request independently while respecting the overall deadline.
+      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+      const frame = await this.client.read({ signal: requestSignal, recoverAuth: false });
+      if (signal.aborted || this.now() - started >= this.timeoutMs) return 'expired';
+      const result = this.observe(frame);
+      onFrame(frame, result);
+      return result;
     };
+    const pause = async ms => this.wait(ms, undefined, { signal });
     try {
       let preflight = await read();
-      // A repeated cloud snapshot may be older than the preflight window.
-      // Wait briefly for a new frame rather than send against stale data.
       const { duplicateAge } = this.profile.timing;
       while (preflight === 'duplicate' && this.current() &&
           this.now() - this.current().received > duplicateAge &&
-          !this.conflict && !signal.aborted && this.now() - started < 2000) {
+          !signal.aborted && this.now() - started < 2000) {
         await pause(400);
         preflight = await read();
       }
       const baseline = this.current();
-      if (!baseline || !this.profile.canWrite(baseline) || this.conflict || signal.aborted ||
+      if (!baseline || !this.profile.canWrite(baseline) || signal.aborted ||
           (preflight !== 'fresh' && !(preflight === 'duplicate' && this.now() - baseline.received <= duplicateAge))) {
         return unconfirmed('preflight did not confirm a recent reading and supported mode');
       }
       const expected = this.profile.expected(baseline, field, value);
       if (this.profile.same(expected, baseline)) return 'confirmed';
-      // A pre-existing out-of-range setpoint is kept as telemetry. Never
-      // turn that stored setpoint on as a side effect of enabling CWU.
       if (!this.profile.allowed(baseline, field, value, this.range)) return unconfirmed('stored setpoint is outside the configured range');
-      let eligible = acknowledged = await post();
-      let retried = false;
-      await pause(this.settleMs);
-      for (let attempt = 0; attempt < 20 && !signal.aborted && this.now() - started < this.timeoutMs; attempt++) {
-        const result = await read();
-        if (result === 'discontinuity' || result === 'seed') return unconfirmed('controller timestamps lost continuity');
-        if (result === 'fresh') {
-          const actual = this.current();
-          // A relative uptime must advance far enough to locate the
-          // sample after this send even with the clock offset.
-          const afterSend = actual.uptime - issuedAgainst.uptime >
-            Math.floor((issuedAt - issuedAgainst.received) / 1000);
-          if (!afterSend) {
-            await pause(400);
-            continue;
-          }
-          if (retried) {
-            // The controller can publish another unchanged frame before
-            // applying the retry. Keep reading within the existing deadline.
-            if (this.profile.same(actual, baseline) && !this.conflict) {
-              await pause(400);
-              continue;
-            }
-            return 'reconciled';
-          }
-          if (this.profile.matches(actual, expected, field)) return 'confirmed';
-          if (!this.profile.same(actual, baseline)) return unconfirmed('controller reported a different setting');
-          if (!eligible || this.conflict || signal.aborted) return unconfirmed('safe retry not authorized by the readback');
-          if (this.now() - issuedAt < this.settleMs) {
-            await pause(400);
-            continue;
-          }
-          if (this.now() - started + this.settleMs + 750 >= this.timeoutMs) return unconfirmed('not enough time for a verified retry');
-          retried = true;
-          await post();
-          await pause(this.settleMs);
-          continue;
-        }
-        // A duplicate cannot authorize a retry or confirm a write. It can
-        // precede the next genuinely fresh frame, so wait for that frame.
-        if (result !== 'echo' && result !== 'duplicate') eligible = false;
-        await pause(400);
+      const issuedAt = this.now();
+      const body = this.profile.command(field, value, this.range);
+      // One command only: delayed snapshots are not permission to resend.
+      let acknowledged = false;
+      try {
+        acknowledged = await this.profile.send(this.client, body,
+          AbortSignal.any([signal, AbortSignal.timeout(8000)])) === true;
+      } catch {
+        // A lost response may still mean the controller accepted the command.
       }
-      return unconfirmed(acknowledged ? 'no fresh confirming controller frame' : 'Timel did not acknowledge the command');
+      let nextReadAt = this.now() + this.readbackIntervalMs;
+      while (!signal.aborted && this.now() - started < this.timeoutMs) {
+        const remaining = this.timeoutMs - (this.now() - started);
+        await pause(Math.min(Math.max(0, nextReadAt - this.now()), remaining));
+        if (signal.aborted || this.now() - started >= this.timeoutMs) break;
+        const readStarted = this.now();
+        try {
+          const result = await read();
+          if (result !== 'fresh') continue;
+          const actual = this.current();
+          const afterSend = actual && actual.uptime - baseline.uptime >
+            Math.floor((issuedAt - baseline.received) / 1000);
+          if (afterSend && this.profile.matches(actual, expected, field)) return 'confirmed';
+        } catch {
+          // Keep the pending display until the deadline despite transient read errors.
+        } finally {
+          nextReadAt = Math.max(readStarted + this.readbackIntervalMs, this.now());
+        }
+      }
+      return unconfirmed(acknowledged ? 'no matching controller frame within 60 seconds' : 'command not confirmed within 60 seconds');
     } catch {
       return unconfirmed('readback unavailable');
     } finally {

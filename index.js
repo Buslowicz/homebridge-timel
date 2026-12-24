@@ -187,43 +187,50 @@ class Platform {
     return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   }
 
-  async setControl(control, label, field, value, responseCharacteristic) {
-    if (this.writeInProgress) {
-      // A concurrent command is not queued or replayed after the first.
-      if (this.activeControl) this.activeControl.conflict = true;
-      this.log.warn?.(label + ' command not sent: another Timel command is in progress.');
+  async setControl(control, label, field, value, responseCharacteristic, displayValue) {
+    if (!this.stopped && this.pendingWrite?.characteristic === responseCharacteristic &&
+        this.pendingWrite.value === displayValue) return displayValue;
+    if (this.stopped || this.writeInProgress || !control.canSet(field, value)) {
+      this.log.warn?.(label + ' command not sent: another command is pending or verified data is unavailable.');
       throw this.controlUnavailable();
     }
     this.writeInProgress = true;
-    this.activeControl = control;
     this.writeRevision++;
-    let finishReadback;
-    this.pendingWrite = { characteristic: responseCharacteristic,
-      done: new Promise(resolve => { finishReadback = resolve; }) };
+    clearTimeout(this.next);
+    this.pendingWrite = { characteristic: responseCharacteristic, value: displayValue };
+    this.refresh();
+    // HAP must not wait for the up-to-one-minute hardware readback.
+    this.confirmation = this.confirmControl(control, label, field, value);
+    return displayValue;
+  }
+
+  async confirmControl(control, label, field, value) {
     try {
-      const outcome = await control.set(field, value);
-      this.refresh();
-      this.notifyControlReadback();
-      if (outcome !== 'confirmed' && outcome !== 'reconciled') {
-        this.controlReadbackUntil = performance.now() + 22000;
-        this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
-        throw this.controlUnavailable();
+      const outcome = await control.set(field, value, (frame, result) => {
+        if (this.stopped) return;
+        if (result === 'fresh') this.readings.accept(frame, performance.now());
+        if (result === 'fresh' || result === 'seed' || result === 'discontinuity' || result === 'invalid') {
+          for (const other of [this.cwu, this.co1, this.co2]) {
+            if (other && other !== control) other.observe(frame);
+          }
+        }
+        this.refresh();
+      });
+      if (!this.stopped) {
+        if (outcome === 'confirmed') this.log.info?.(`${label} ${field} confirmed by controller.`);
+        else this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
       }
-      // HAP otherwise caches the value requested by Home. Return the actual
-      // readback even if the single retry reconciled to a different value.
-      const actual = this.channels.find(c => c.characteristic === responseCharacteristic)?.getValue();
-      if (actual === undefined) throw this.controlUnavailable();
-      this.controlReadbackUntil = performance.now() + 12000;
-      return actual;
+    } catch {
+      if (!this.stopped) this.log.warn?.(`${label} ${field} confirmation failed.`);
     } finally {
-      this.activeControl = undefined;
-      this.writeInProgress = false;
       this.pendingWrite = undefined;
-      finishReadback();
-      this.refresh();
-      if (this.controlReadbackUntil > performance.now() && !this.polling && !this.stopped) {
+      this.writeInProgress = false;
+      if (!this.stopped) {
+        this.controlReadbackUntil = 0;
+        this.refresh();
+        this.notifyControlReadback();
         clearTimeout(this.next);
-        this.next = setTimeout(() => void this.poll(), 750);
+        this.next = setTimeout(() => void this.poll(), 30000);
         this.next.unref?.();
       }
     }
@@ -274,7 +281,7 @@ class Platform {
   bindControlWrite(characteristic, control, label, field, mapValue) {
     const { hap } = this.api;
     characteristic.setProps({ perms: [...new Set([...characteristic.props.perms, hap.Perms.WRITE_RESPONSE])] });
-    characteristic.onSet(value => this.setControl(control, label, field, mapValue(value), characteristic));
+    characteristic.onSet(value => this.setControl(control, label, field, mapValue(value), characteristic, value));
   }
 
   bindControlTemperature(characteristic, control, label, field, range, encode) {
@@ -413,10 +420,8 @@ class Platform {
       return value;
     };
     characteristic.onGet(() => {
-      // Do not feed HomeKit the old setpoint while it awaits a verified write.
-      // Reads of other characteristics remain independent and never wait.
       const pending = this.pendingWrite;
-      if (pending?.characteristic === characteristic) return pending.done.then(read);
+      if (pending?.characteristic === characteristic) return pending.value;
       return read();
     });
     fault?.onGet(() => Number(getValue() === undefined));
@@ -425,8 +430,8 @@ class Platform {
 
   refresh() {
     for (const channel of this.channels) {
-      if (this.pendingWrite?.characteristic === channel.characteristic) continue;
-      const value = channel.getValue();
+      const pending = this.pendingWrite;
+      const value = pending?.characteristic === channel.characteristic ? pending.value : channel.getValue();
       if (value === channel.previous) continue;
       channel.previous = value;
       if (value === undefined && channel.clearWhenUnavailable) channel.characteristic.value = null;
@@ -437,7 +442,7 @@ class Platform {
   }
 
   async poll() {
-    if (this.polling || this.stopped) return;
+    if (this.polling || this.stopped || this.writeInProgress) return;
     this.polling = true;
     try {
       const revision = this.writeInProgress ? undefined : this.writeRevision;
@@ -459,6 +464,8 @@ class Platform {
       this.polling = false;
     }
     this.refresh();
+    if (this.writeInProgress || this.stopped) return;
+    clearTimeout(this.next);
     const resync = performance.now() < this.controlReadbackUntil;
     // The short reconciliation window is read-only and still respects failures/backoff.
     this.next = setTimeout(() => void this.poll(), resync && this.delay === 30000 ? 2000 : this.delay);

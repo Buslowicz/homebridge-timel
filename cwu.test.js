@@ -74,7 +74,7 @@ test('one-field mode and target writes accept authoritative readback with option
     ['DHWTempCmd', 49, { DHWTempCmd: '4900' }],
   ]) {
     for (const echo of [[], [{ FrameType: 'DataToSend' }, { FrameType: 'DataSent' }]]) {
-      const { cwu, prime, posts } = setup([sample(1), ...echo, sample(3, change)]);
+      const { cwu, prime, posts } = setup([sample(1), ...echo, sample(6 + echo.length * 5, change)]);
       prime();
       assert.equal(await cwu.set(field, value), 'confirmed');
       assert.deepEqual(posts, [change]);
@@ -82,12 +82,12 @@ test('one-field mode and target writes accept authoritative readback with option
   }
 });
 
-test('one settled old full reading allows one resend and next full reading is authoritative', async () => {
-  const { cwu, prime, posts } = setup([sample(1), sample(3), sample(4, { DHWTempCmd: '5100' })]);
+test('a different controller setting does not confirm or resend the command', async () => {
+  const { cwu, prime, posts } = setup([sample(1), ...Array.from({length:11}, (_,i) => sample(6+i*5,{DHWTempCmd:'5100'}))]);
   prime();
-  assert.equal(await cwu.set('DHWTempCmd', 49), 'reconciled');
+  assert.equal(await cwu.set('DHWTempCmd', 49), 'unconfirmed');
   assert.equal(cwu.current().target, 51);
-  assert.deepEqual(posts, [{ DHWTempCmd: '4900' }, { DHWTempCmd: '4900' }]);
+  assert.deepEqual(posts, [{ DHWTempCmd: '4900' }]);
 });
 
 test('no second POST for timeout, invalid data, duplicates alone, restart or an unrelated change', async () => {
@@ -119,7 +119,7 @@ test('schedule, unsupported firmware, invalid target and missing precondition bl
   assert.equal(cwu.current(), undefined);
 });
 
-test('a conflicting HAP command blocks automatic replay', async () => {
+test('a conflicting command is rejected and never replayed', async () => {
   const { cwu, prime, posts } = setup([sample(1), sample(3)]);
   prime();
   const wait = cwu.wait;
@@ -158,7 +158,7 @@ test('transport is off by default and opt-in sends only the authenticated CWU fi
 test('old targets above 60 remain readable and can be lowered with no mode write', async () => {
   const high = { DHWTempCmd: '7150' };
   const { cwu, prime, posts } = setup([
-    sample(1, high), sample(1, high), sample(3, { DHWTempCmd: '6000' }),
+    sample(1, high), sample(6, { DHWTempCmd: '6000' }),
   ]);
   prime(high);
   assert.equal(cwu.current().target, 71.5);
@@ -173,7 +173,7 @@ const room = { DevType:'SKZP-02S V2.10 2018-01-13', CH1Mode:'Active', CH1RoomMod
 
 test('CO1 writes the room comfort setting only and accepts full readback without an echo', async () => {
   const change = { CH1RoomTempCom: '2170' };
-  const { cwu: co1, prime, posts } = setup([sample(1, room), sample(3, {...room, ...change})], [], Co1);
+  const { cwu: co1, prime, posts } = setup([sample(1, room), sample(6, {...room, ...change})], [], Co1);
   prime(room);
   assert.equal(co1.current().actual, 21.33);
   assert.equal(co1.current().pump, true);
@@ -182,15 +182,15 @@ test('CO1 writes the room comfort setting only and accepts full readback without
   assert.deepEqual(posts,[change]);
 });
 
-test('CO1 ignores both echoes and reconciles the first fresh full reading after one retry', async () => {
+test('CO1 waits through echoes and mismatched settings for the requested value', async () => {
   const { cwu: co1, prime, posts } = setup([
-    sample(1, room), {FrameType:'DataToSend'}, {FrameType:'DataSent'}, sample(3, room),
-    sample(4,{...room,CH1RoomTempCom:'2180'}),
+    sample(1,room), {FrameType:'DataToSend'}, {FrameType:'DataSent'}, sample(16,room),
+    sample(21,{...room,CH1RoomTempCom:'2180'}),sample(26,{...room,CH1RoomTempCom:'2170'}),
   ], [], Co1);
   prime(room);
-  assert.equal(await co1.set('CH1RoomTempCom', 21.7), 'reconciled');
-  assert.equal(co1.current().target, 21.8);
-  assert.deepEqual(posts,[{CH1RoomTempCom:'2170'}, {CH1RoomTempCom:'2170'}]);
+  assert.equal(await co1.set('CH1RoomTempCom',21.7),'confirmed');
+  assert.equal(co1.current().target,21.7);
+  assert.deepEqual(posts,[{CH1RoomTempCom:'2170'}]);
 });
 
 test('CO1 refuses writes outside Comfort mode, when stopped or missing a room sensor', async () => {
@@ -255,7 +255,7 @@ test('temperature configuration defaults and malformed pairs fall back independe
 test('both controls and their API transports enforce configured limits while raw values survive', async () => {
   const ranges=temperatureRanges({cwuMinTemp:40,cwuMaxTemp:65,co1MinTemp:16,co1MaxTemp:32});
   const water={DHWTempCmd:'3900'};
-  const {cwu,prime,posts}=setup([sample(1,water),sample(1,water),sample(3,{DHWTempCmd:'6500'})],[],Cwu,ranges.cwu);
+  const {cwu,prime,posts}=setup([sample(1,water),sample(6,{DHWTempCmd:'6500'})],[],Cwu,ranges.cwu);
   prime(water);
   assert.equal(cwu.current().target,39);
   assert.equal(await cwu.set('DHWMode','Still_On'),'unconfirmed');
@@ -278,16 +278,16 @@ test('both controls and their API transports enforce configured limits while raw
   assert.equal(await client.postCo1({CH1RoomTempCom:'3200'}),true);
 });
 
-test('CWU accepts decimal setpoints as Timel hundredths and waits through duplicate reads for the one permitted retry', async () => {
+test('CWU accepts decimal setpoints and waits through duplicate and echo frames without resending', async () => {
   const change={DHWTempCmd:'4850'};
   const {cwu,prime,posts}=setup([
-    sample(1),sample(1),{FrameType:'DataToSend'},sample(3),{FrameType:'DataSent'},sample(5,change)
+    sample(1),sample(1),{FrameType:'DataToSend'},sample(16),{FrameType:'DataSent'},sample(26,change)
   ]);
   prime();
   assert.equal(targetCommand(48.5),'4850');
-  assert.equal(await cwu.set('DHWTempCmd',48.5),'reconciled');
+  assert.equal(await cwu.set('DHWTempCmd',48.5),'confirmed');
   assert.equal(cwu.current().target,48.5);
-  assert.deepEqual(posts,[change,change]);
+  assert.deepEqual(posts,[change]);
 });
 
 test('CWU confirms the requested field without resending when the other field changes on the controller', async () => {
@@ -299,7 +299,7 @@ test('CWU confirms the requested field without resending when the other field ch
 
 test('CO2 matches the coded Timel room fields, waits for readback, and does not touch CO1', async () => {
   const co2={C108:'1840',C112:'1',C113:'1970',C116:'2',CH2Mode:'Active',CH1RoomTempCom:'2150',DevStatus:'MOD04803211100'};
-  const {cwu,prime,posts}=setup([sample(1,co2),{FrameType:'DataSent'},sample(3,{...co2,C113:'2020'})],[],Co2);
+  const {cwu,prime,posts}=setup([sample(1,co2),{FrameType:'DataSent'},sample(11,{...co2,C113:'2020'})],[],Co2);
   prime(co2);
   assert.equal(cwu.current().actual,18.4);
   assert.equal(cwu.current().pump,true);
@@ -343,7 +343,7 @@ test('room thermostats wait for a fresh preflight instead of rejecting an older 
   const co2 = { C108:'1840', C112:'1', C113:'1970', C116:'2', CH2Mode:'Active' };
   for (const [Control, data, field] of [[Co1, room, 'CH1RoomTempCom'], [Co2, co2, 'C113']]) {
     const change = { [field]:'2200' };
-    const {cwu,prime,advance,posts} = setup([sample(1,data),sample(7,data),sample(9,{...data,...change})],[],Control);
+    const {cwu,prime,advance,posts} = setup([sample(1,data),sample(7,data),sample(12,{...data,...change})],[],Control);
     prime(data);
     advance(5600);
     assert.equal(await cwu.set(field,22),'confirmed');
@@ -356,41 +356,33 @@ test('room thermostats wait for a fresh preflight instead of rejecting an older 
   }
 });
 
-test('room thermostats still require an acknowledged write and a fresh unchanged frame before retry', async () => {
-  const co2={C108:'1840',C112:'1',C113:'1970',C116:'2',CH2Mode:'Active'};
-  for (const [Control,data,field] of [[Co1,room,'CH1RoomTempCom'],[Co2,co2,'C113']]) {
-    const change = {[field]:'2200'};
-    const reads = [sample(1,data),sample(1,data),sample(3,data),sample(5,{...data,...change})];
-    const good = setup([...reads],[],Control);
-    good.prime(data);
-    assert.equal(await good.cwu.set(field,22),'reconciled');
-    assert.equal(good.cwu.current().target,22);
-    assert.deepEqual(good.posts,[change,change]);
-    const noAck = setup([...reads],[false],Control);
-    noAck.prime(data);
-    assert.equal(await noAck.cwu.set(field,22),'unconfirmed');
-    assert.deepEqual(noAck.posts,[change]);
-    const duplicates = setup(Array.from({length:20},()=>sample(1,data)),[],Control);
-    duplicates.prime(data);
-    assert.equal(await duplicates.cwu.set(field,22),'unconfirmed');
-    assert.deepEqual(duplicates.posts,[change]);
-  }
-});
-
-test('all controls wait through an unchanged post-retry frame without a third command', async () => {
+test('all controls poll every five seconds until a matching fresh frame or sixty-second deadline', async () => {
   const co2={C108:'1840',C112:'1',C113:'1970',C116:'2',CH2Mode:'Active'};
   for (const [Control,data,field] of [[Co1,room,'CH1RoomTempCom'],[Co2,co2,'C113'],[Cwu,base,'DHWTempCmd']]) {
-    const change = {[field]:'2200'};
-    const delayed=setup([sample(1,data),sample(3,data),sample(5,data),sample(6,{...data,...change})],[],Control);
-    delayed.prime(data);
-    assert.equal(await delayed.cwu.set(field,22),'reconciled');
-    assert.equal(delayed.cwu.current().target,22);
-    assert.deepEqual(delayed.posts,[change,change]);
-    const unchanged=setup([sample(1,data),sample(3,data),sample(5,data),...Array.from({length:20},()=>sample(5,data))],[],Control);
+    const change={[field]:'2200'};
+    for (const acknowledgement of [true,false,new Error('response lost')]) {
+      const fixture=setup([sample(1,data),sample(6,data),new Error('temporary error'),
+        sample(16,{...data,...change})],[acknowledgement],Control);
+      fixture.prime(data);
+      const times=[];
+      const read=fixture.cwu.client.read;
+      fixture.cwu.client.read=async options=>{times.push(fixture.cwu.now());return read(options);};
+      assert.equal(await fixture.cwu.set(field,22),'confirmed');
+      assert.deepEqual(times,[1000,6000,11000,16000]);
+      assert.equal(fixture.cwu.current().target,22);
+      assert.deepEqual(fixture.posts,[change]);
+    }
+    const unchanged=setup([sample(1,data),...Array.from({length:11},(_,i)=>sample(6+i*5,data))],[],Control);
     unchanged.prime(data);
     assert.equal(await unchanged.cwu.set(field,22),'unconfirmed');
+    assert.equal(unchanged.cwu.now(),61000);
     assert.equal(unchanged.cwu.current().target,Number(data[field])/100);
-    assert.deepEqual(unchanged.posts,[change,change]);
+    assert.deepEqual(unchanged.posts,[change]);
+    const duplicates=setup(Array.from({length:12},()=>sample(1,data)),[],Control);
+    duplicates.prime(data);
+    assert.equal(await duplicates.cwu.set(field,22),'unconfirmed');
+    assert.equal(duplicates.cwu.current(),undefined);
+    assert.deepEqual(duplicates.posts,[change]);
   }
 });
 
@@ -417,4 +409,31 @@ test('shared transport guard allows only each enabled profile’s exact field an
   await assert.rejects(client.postCo2({DHWMode:'Stop'}));
   assert.deepEqual(requests.filter(r=>r.method==='POST'&&!r.url.endsWith('/login')).map(r=>JSON.parse(r.body)),
     [...commands.map(([,body])=>body),{DHWMode:'Stop'}]);
+});
+
+test('slow GETs do not extend the confirmation deadline or count late matching frames', async () => {
+  const {cwu,prime,posts,advance}=setup([sample(1),sample(6),sample(56,{DHWTempCmd:'4900'})]);
+  prime();
+  let requests=0;
+  const read=cwu.client.read;
+  cwu.client.read=async options=>{
+    const frame=await read(options);
+    if (++requests===2) advance(45000);
+    if (requests===3) advance(10000);
+    return frame;
+  };
+  assert.equal(await cwu.set('DHWTempCmd',49),'unconfirmed');
+  assert.equal(cwu.current(),undefined);
+  assert.deepEqual(posts,[{DHWTempCmd:'4900'}]);
+  assert.equal(requests,3);
+});
+
+test('a pending command ends on shutdown without another read or write', async () => {
+  const {cwu,prime,posts}=setup([sample(1),sample(6,{DHWTempCmd:'4900'})]);
+  prime();
+  const wait=cwu.wait;
+  cwu.wait=async (...args)=>{cwu.stop();await wait(...args);};
+  assert.equal(await cwu.set('DHWTempCmd',49),'unconfirmed');
+  assert.equal(cwu.current().target,47);
+  assert.deepEqual(posts,[{DHWTempCmd:'4900'}]);
 });

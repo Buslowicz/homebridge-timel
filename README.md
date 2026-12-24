@@ -155,18 +155,15 @@ the water delivered to taps is not safely limited. See
 CWU and CO1 are opt-in. The optional CO2 thermostat is experimental and has
 only been tested with simulated controller responses. A write requires fresh
 `SkzpData` from the supported controller. The plugin ignores `DataToSend`
-and `DataSent` and only retries once, when an acknowledged write is followed
-by a fresh full reading showing the exact old setting. After the retry it
-shows the controller's actual reading, never an optimistic value. All three controls
-continue reading through unchanged post-retry snapshots within the original
-deadline without sending a third command. CWU, CO1
-and CO2 return the verified value to HomeKit and send a fresh state event
-after Apple's write response. A concurrent read of the setting being written
-waits for verification rather than returning an intermediate old setpoint;
-other sensor reads are not delayed. If readback does not arrive in time, the bridge
-continues checking briefly without sending extra commands. A stale duplicate
-preflight can wait briefly for a fresh frame, but does not permit a write. Conflicting
-commands, ambiguous writes, and stale readings don't authorize a repeat.
+and `DataSent` as confirmation. A validated setting is shown optimistically
+in Apple Home while the controller is checked every 5 seconds for up to
+60 seconds. Ordinary polling is every 30 seconds; actual sensor readings
+remain independent of the optimistic display. The first matching fresh
+controller frame ends the pending state. On timeout, the bridge logs an
+unconfirmed command and returns to real controller state (or unavailable
+if no fresh state exists). There is no automatic command replay. Fresh
+preflight validation, configured range guards and exclusive command
+handling still apply.
 Current heating status follows the controller's pump outputs, not a sensor
 measurement of delivered heat. Existing diagnostic values remain read-only
 and show the controller's actual configured settings even outside the controls' ranges.

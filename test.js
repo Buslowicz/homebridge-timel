@@ -464,7 +464,7 @@ test('invalid explicit files never fall back or make a network request', async t
   assert.equal(calls, 0);
 });
 
-test('all thermostat write replies expose only verified readback and reconcile after the HAP write', async () => {
+test('all controls expose optimistic values immediately, keep actual telemetry, and reconcile on failure', {timeout: 5000}, async () => {
   let Platform;
   require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
   const C = {CurrentTemperature:'current',TargetTemperature:'target',HeatingThresholdTemperature:'threshold',
@@ -484,14 +484,14 @@ test('all thermostat write replies expose only verified readback and reconcile a
   for (const [label,field] of [['CO1','CH1RoomTempCom'],['CO2','C113'],['CWU','DHWTempCmd']]) {
     chars.clear(); events.length=0; warnings.length=0;
     const platform = new Platform({warn:message=>warnings.push(message)},{controllerId:'fixture'},api);
-    let target=21; let result='reconciled'; let mode='Stop';
+    let target=21; let result='confirmed'; let mode='Stop';
     let complete;
     const received = [];
-    const control={current:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active',mode}),
+    const control={canSet:()=>true,current:()=>({target,actual:20,pump:false,roomMode:'Comfort',circuit:'Active',mode}),
       reason:'no fresh confirming controller frame',async set(key,value){
         received.push([key,value]);
         await new Promise(resolve=>{complete=resolve;});
-        if(result==='reconciled') {
+        if(result==='confirmed') {
           if(key==='DHWMode')mode=value;
           else target=value;
         }
@@ -510,44 +510,53 @@ test('all thermostat write replies expose only verified readback and reconcile a
     assert.equal(characteristic.get(),21);
     platform.notifyControlReadback();
     const setting = characteristic.set(22);
-    const pending = Promise.resolve(characteristic.get());
-    let readSettled=false;
-    pending.then(()=>{readSettled=true;});
+    let guard;
+    try {
+      assert.equal(await Promise.race([setting,new Promise((_,reject)=>{
+        guard=setTimeout(()=>reject(new Error('HAP set blocked on controller readback')),100);
+      })]),22);
+    } finally { clearTimeout(guard); }
+    assert.equal(characteristic.get(),22);
+    assert.equal(characteristic.value,22);
     assert.equal(chars.get(C.CurrentTemperature).get(),20);
+    assert.equal(platform.writeInProgress,true);
+    assert.equal(await characteristic.set(22),22);
+    await assert.rejects(characteristic.set(23),/unconfirmed/);
     await new Promise(resolve=>setTimeout(resolve,300));
-    assert.equal(readSettled,false);
-    assert.ok(!events.some(([key])=>key===targetKey));
-    // A snapshot changes while the write is still being verified.
+    assert.ok(!events.some(([key,value])=>key===targetKey&&value!==22));
     target=21.5;
     platform.refresh();
-    assert.equal(characteristic.value,21);
+    assert.equal(characteristic.value,22);
+    assert.equal(characteristic.get(),22);
     complete();
-    assert.equal(await setting,22);
-    assert.equal(await pending,22);
+    await platform.confirmation;
     assert.equal(characteristic.get(),22);
     assert.deepEqual(received,[[field,22]]);
-    clearTimeout(platform.next);
+    assert.equal(platform.writeInProgress,false);
+    assert.ok(platform.next);
+    assert.equal(platform.controlReadbackUntil,0);
     await new Promise(resolve=>setTimeout(resolve,300));
     assert.ok(events.some(([key,value])=>key===targetKey&&value===22));
     result='unconfirmed';
-    const failing = characteristic.set(23);
-    const readOnFailure = Promise.resolve(characteristic.get());
+    assert.equal(await characteristic.set(23),23);
+    assert.equal(characteristic.get(),23);
     complete();
-    await assert.rejects(failing,/unconfirmed/);
-    assert.equal(await readOnFailure,22);
+    await platform.confirmation;
     assert.equal(characteristic.get(),22);
+    assert.equal(characteristic.value,22);
     assert.ok(warnings.some(message=>message.includes(label)&&message.includes('no fresh confirming')));
     if(label==='CWU') {
       assert.equal(chars.get(C.Active).get(),C.Active.INACTIVE);
       assert.equal(mode,'Stop');
       assert.throws(()=>characteristic.set(99),/invalid/);
       assert.throws(()=>chars.get(C.Active).set(2),/unconfirmed/);
-      result='reconciled';
+      result='confirmed';
       const enabling=chars.get(C.Active).set(C.Active.ACTIVE);
-      const pendingMode=Promise.resolve(chars.get(C.Active).get());
-      complete();
       assert.equal(await enabling,C.Active.ACTIVE);
-      assert.equal(await pendingMode,C.Active.ACTIVE);
+      assert.equal(chars.get(C.Active).get(),C.Active.ACTIVE);
+      assert.equal(mode,'Stop');
+      complete();
+      await platform.confirmation;
       assert.equal(mode,'Still_On');
       assert.equal(target,22);
       assert.deepEqual(received,[[field,22],[field,23],['DHWMode','Still_On']]);
