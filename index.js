@@ -205,7 +205,8 @@ class Platform {
       return displayValue;
     }
     if (this.stopped || !control.canRequest(field, value)) {
-      this.log.warn?.(`${label} ${field} command not sent: verified data or supported setting unavailable.`);
+      const reason = control.writeBlockReason?.() ?? 'verified data or supported setting unavailable';
+      this.log.warn?.(`${label} ${field} command not sent: ${reason}.`);
       throw this.controlUnavailable();
     }
     const now = this.controlNow();

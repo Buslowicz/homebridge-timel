@@ -793,3 +793,13 @@ test('a single non-emergency edit never invokes transport on the leading edge',a
     assert.deepEqual(attempts,[['DHWTempCmd',49]]);
   }finally{p.stopped=true;clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
 });
+
+test('CO1 coded telemetry appears under stable HomeKit identities and diagnostics without accepting command echoes',()=>{
+  const r=new Readings(), ids=['CH1RoomTempAct','CH1MixTempAct','CH1MixTempCmd','CH1MixValueAct','CH1RoomTempCom'];
+  r.accept({...frame,C008:'2040',C006:'3070',C007:'3220',C001:'56',C013:'2100'},0);
+  assert.deepEqual(ids.map(k=>r.get(k,1)),[20.4,30.7,32.2,56,21]);
+  r.accept({...frame,FrameType:'DataSent',C013:'1990'},2);
+  assert.equal(r.get('CH1RoomTempCom',3),21);
+  r.accept({...frame,C013:'',CH1RoomTempCom:'1990'},4);
+  assert.equal(r.get('CH1RoomTempCom',5),undefined);
+});

@@ -7,6 +7,7 @@ const maxTarget = 60;
 const minComfort = 7;
 const maxComfort = 30;
 const comfortField = 'CH1RoomTempCom';
+const codedComfortField = 'C013';
 const co2ComfortField = 'C113';
 const defaultCwuRange = Object.freeze({ min: minTarget, max: maxTarget });
 const defaultCo1Range = Object.freeze({ min: minComfort, max: maxComfort });
@@ -66,11 +67,40 @@ function roomProfile(targetField, transport, roomFields) {
     roomFields,
   };
 }
-const co1Profile = roomProfile(comfortField, 'postCo1', frame => {
-  // The official web UI chooses the legacy alias only when C013 is absent.
-  if (frame.C013 != null || typeof frame.CH1Mode !== 'string' || typeof frame.CH1RoomMode !== 'string') return;
-  return { raw: frame.CH1RoomTempAct, roomMode: frame.CH1RoomMode, circuit: frame.CH1Mode, pumpIndex: 10 };
+// Coded fields win on reads in Timel's panel; a conflicting legacy value
+// still makes it unsafe to write. Select the wire key only after preflight.
+const circuitModes = new Map([['0', 'Stop'], ['1', 'Active'], ['2', 'Timer']]);
+const roomModes = new Map([['0', 'Off'], ['1', 'Economy'], ['2', 'Comfort'], ['3', 'Timer']]);
+function co1Mode(raw, codes) {
+  if (typeof raw !== 'string' && !Number.isInteger(raw)) return;
+  return codes.get(String(raw)) ?? (typeof raw === 'string' ? raw : undefined);
+}
+function aliasesAgree(a, b, decode = x => x) {
+  return a == null || b == null || decode(a) === decode(b);
+}
+const co1Base = roomProfile(comfortField, 'postCo1', frame => {
+  const wireField = frame[codedComfortField] != null ? codedComfortField : comfortField;
+  return {
+    raw: frame.C008 ?? frame.CH1RoomTempAct, pumpIndex: 10,
+    circuit: co1Mode(frame.C012 ?? frame.CH1Mode, circuitModes),
+    roomMode: co1Mode(frame.C016 ?? frame.CH1RoomMode, roomModes),
+    wireField,
+    consistent: aliasesAgree(frame.C013, frame[comfortField]) &&
+      aliasesAgree(frame.C008, frame.CH1RoomTempAct) &&
+      aliasesAgree(frame.C012, frame.CH1Mode, x => co1Mode(x, circuitModes)) &&
+      aliasesAgree(frame.C016, frame.CH1RoomMode, x => co1Mode(x, roomModes)),
+  };
 });
+const co1Profile = {
+  ...co1Base,
+  same: (a, b) => co1Base.same(a, b) && a.wireField === b.wireField && a.consistent === b.consistent,
+  canWrite: state => state.consistent && co1Base.canWrite(state) && !!comfortCommand(state.target, co1Bounds),
+  writeBlockReason: state => state?.consistent === false ? 'conflicting coded and legacy CO1 fields; read-only' : undefined,
+  matches(actual, expected) {
+    return this.canWrite(actual) && actual.wireField === expected.wireField && co1Base.matches(actual, expected);
+  },
+  wireBody: (body, baseline) => ({ [baseline.wireField]: body[comfortField] }),
+};
 const co2Profile = roomProfile(co2ComfortField, 'postCo2', frame => {
   // The Timel panel writes C113 for CO2. Do not guess a writable legacy alias.
   const circuit = (frame.C112 != null || frame.CH2Mode != null) &&
@@ -93,17 +123,17 @@ function validControlBody(label, body, range) {
     const raw = body[field];
     if (typeof raw !== 'string') return false;
     const value = field === 'DHWMode' ? raw : Number(raw) / 100;
-    return controlProfiles[label].command(field, value, range)?.[field] === raw;
+    const logical = label === 'CO1' && field === codedComfortField ? comfortField : field;
+    return controlProfiles[label].command(logical, value, range)?.[logical] === raw;
   });
 }
-// Permit only the already validated writable CWU and legacy CO1 keys
-// evidenced together in the web panel. CO2 and unverified aliases stay out.
+// Allow a CWU group plus exactly one CO1 comfort key. CO2 stays separate.
 function validCombinedControlBody(body, ranges, enabled) {
   if (!body || typeof body !== 'object' || Array.isArray(body) || !enabled.has('CWU') || !enabled.has('CO1')) return false;
   const groups = { CWU: [], CO1: [] };
   for (const [field, raw] of Object.entries(body)) {
     if (field === 'DHWMode' || field === 'DHWTempCmd') groups.CWU.push([field, raw]);
-    else if (field === comfortField) groups.CO1.push([field, raw]);
+    else if (field === comfortField || field === codedComfortField) groups.CO1.push([field, raw]);
     else return false;
   }
   return Object.entries(groups).every(([label, entries]) => entries.length && validControlBody(label, Object.fromEntries(entries), ranges[label]));
@@ -135,12 +165,13 @@ function parseFrame(frame, device, profile) {
     ? frame.DevStatus : undefined;
   if (profile.roomFields) {
     const fields = profile.roomFields(frame);
-    const rawTarget = frame[profile.targetField];
+    const rawTarget = frame[fields?.wireField ?? profile.targetField];
     if (!fields || !number(rawTarget, minComfort * 100, 5000)) return;
     const { raw, roomMode, circuit, pumpIndex } = fields;
     const actual = typeof raw === 'string' && /^-?\d{1,5}$/.test(raw) && Number(raw) >= -2000 && Number(raw) <= 6500
       ? Number(raw) / 100 : undefined;
     return { ...moment, actual, target: Number(rawTarget) / 100, roomMode, circuit,
+      ...(fields.wireField ? { wireField: fields.wireField, consistent: fields.consistent } : {}),
       pump: status ? status[pumpIndex] === '1' : undefined };
   }
   if (typeof frame.DHWMode !== 'string' || !/^[A-Za-z_0-9]{1,24}$/.test(frame.DHWMode) ||
@@ -214,6 +245,10 @@ class VerifiedControl {
     if (this.latestReport && this.now() - this.latestReport.received < reportMaxAge) return this.latestReport;
   }
 
+  writeBlockReason(state = this.current() ?? this.reported()) {
+    return this.profile.writeBlockReason?.(state);
+  }
+
   canRequest(field, value) {
     const baseline = this.current() ?? this.reported();
     return !this.shutdown.signal.aborted && baseline &&
@@ -253,12 +288,12 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
   });
   const labels = new Set(controls.map(control => control.profile.label));
   const ranges = Object.fromEntries(controls.map(control => [control.profile.label, control.range]));
-  const body = Object.assign({}, ...plans.map(plan => plan.body));
+  const logicalBody = Object.assign({}, ...plans.map(plan => plan.body));
   if (timeoutMs <= 0 || labels.size !== controls.length ||
       controls.some(control => control.client !== primary.client || control.device !== primary.device) ||
       plans.some(({control, entries, body}) => !entries.length || entries.length !== Object.keys(body).length ||
         !validControlBody(control.profile.label, body, control.range) || !entries.every(([field, value]) => control.canSet(field, value))) ||
-      (controls.length > 1 && !validCombinedControlBody(body, ranges, labels))) {
+      (controls.length > 1 && !validCombinedControlBody(logicalBody, ranges, labels))) {
     return unconfirmed('no verified supported setting or another command is in progress');
   }
   for (const control of controls) { control.reason = undefined; control.busy = true; }
@@ -289,7 +324,8 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
         if (!candidate || !(result === 'fresh' || (result === 'duplicate' && control.now() - candidate.received <= control.profile.timing.duplicateAge))) {
           ready = false; continue;
         }
-        if (!control.profile.canWrite(candidate)) return unconfirmed('preflight: controller mode or sensor does not permit this setting');
+        if (!control.profile.canWrite(candidate)) return unconfirmed('preflight: ' +
+          (control.writeBlockReason(candidate) ?? 'controller mode or sensor does not permit this setting'));
         plan.baseline = candidate;
       }
       if (ready) break;
@@ -303,6 +339,13 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
       plan.issuedAt = control.now();
     }
     if (!force && plans.every(({control, expected, baseline}) => control.profile.same(expected, baseline))) return 'confirmed';
+    const body = {};
+    for (const { control, body: logical, baseline } of plans) {
+      const wire = control.profile.wireBody ? control.profile.wireBody(logical, baseline) : logical;
+      if (!validControlBody(control.profile.label, wire, control.range)) return unconfirmed('unsupported controller wire format');
+      Object.assign(body, wire);
+    }
+    if (controls.length > 1 && !validCombinedControlBody(body, ranges, labels)) return unconfirmed('unsupported combined wire format');
     let acknowledged = false;
     try {
       // Do not cancel an in-flight POST merely because a setting was corrected.

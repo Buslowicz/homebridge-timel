@@ -209,7 +209,7 @@ test('CO1 refuses writes outside Comfort mode, when stopped or missing a room se
   assert.equal(comfortCommand(30),'3000');
 });
 
-test('CO1 legacy transport allows one exact bounded field, disabled unless separately enabled', async () => {
+test('CO1 transport allows one exact bounded alias, disabled unless separately enabled', async () => {
   const requests=[];
   const request = async (url, options) => {
     requests.push({url,...options});
@@ -219,16 +219,19 @@ test('CO1 legacy transport allows one exact bounded field, disabled unless separ
   const blocked = new TimelClient(device,env,request,undefined,true,false);
   await blocked.read();
   await assert.rejects(blocked.postCo1({CH1RoomTempCom:'2100'}));
+  await assert.rejects(blocked.postCo1({C013:'2100'}));
   const client = new TimelClient(device,env,request,undefined,false,true);
   await client.read();
   for(const payload of [{CH1RoomTempCmd:'2100'},{CH1RoomTempCom:'3010'},{CH1RoomTempCom:'2191'},{CH1RoomTempCom:'0690'},
-      {CH1RoomTempCom:'2200',CH1Mode:'Stop'},{CH1RoomTempCom:2200},{C013:'2100'}]) {
+      {CH1RoomTempCom:'2200',CH1Mode:'Stop'},{CH1RoomTempCom:2200},{C013:'3001'},{C013:'2100',CH1RoomTempCom:'2100'}]) {
     await assert.rejects(client.postCo1(payload));
   }
   await assert.rejects(client.postCwu({DHWMode:'Stop'}));
   assert.equal(requests.filter(r=>r.method==='POST').length,2);
   assert.ok(await client.postCo1({CH1RoomTempCom:'2200'}));
   assert.deepEqual(JSON.parse(requests.at(-1).body),{CH1RoomTempCom:'2200'});
+  assert.ok(await client.postCo1({C013:'2100'}));
+  assert.deepEqual(JSON.parse(requests.at(-1).body),{C013:'2100'});
   assert.equal(requests.at(-1).url,`https://e.timel.pl/api/controllers/${device}/data`);
 });
 
@@ -663,10 +666,86 @@ test('combined transport independently enforces opt-in, ranges and the exact cro
       assert.equal(await writer.postCombined(expected),true);
       assert.deepEqual(JSON.parse(calls.at(-1).body),expected);
       assert.equal(await writer.postCombined({DHWTempCmd:'5000',CH1RoomTempCom:'1990'}),true);
-    } else {await assert.rejects(writer.postCombined(expected));assert.equal(calls.length,before);}
+      assert.equal(await writer.postCombined({DHWTempCmd:'5000',C013:'1990'}),true);
+    } else {await assert.rejects(writer.postCombined(expected));await assert.rejects(writer.postCombined({DHWMode:'Still_On',C013:'1990'}));assert.equal(calls.length,before);}
     for(const invalid of [{...expected,C013:'1980'},{...expected,C113:'1990'},{...expected,DHWTempCmd:'5000'},
       {...expected,CH1RoomTempCom:'2490'},{...expected,CH1RoomTempCom:1990},{...expected,BoilerTempCmd:'5000'}, {DHWMode:'Still_On'},null]) {
       const before=calls.length;await assert.rejects(writer.postCombined(invalid));assert.equal(calls.length,before);
     }
+  }
+});
+
+const codedRoom = { C008: '2040', C012: '1', C013: '2100', C016: '2', DevStatus: 'MOD04803211000' };
+test('CO1 prefers coded target and modes for presentation; disagreements disable writes', async () => {
+  for (const extra of [{CH1RoomTempCom:'1980'}, {CH1RoomMode:'Economy'}, {CH1Mode:'Stop'}, {CH1RoomTempAct:'1980'}]) {
+    const row={...codedRoom,...extra};
+    const f=setup([sample(1,row)],[],Co1); f.prime(row);
+    const {actual,target,circuit,roomMode,pump}=f.cwu.reported();
+    assert.deepEqual({actual,target,circuit,roomMode,pump},{actual:20.4,target:21,circuit:'Active',roomMode:'Comfort',pump:true});
+    assert.equal(await f.cwu.set('CH1RoomTempCom',22),'unconfirmed'); assert.deepEqual(f.posts,[]);
+  }
+});
+
+test('CO1 coded-only, mixed and equivalent aliases send only C013 and confirm from it', async () => {
+  for (const extra of [{}, {CH1RoomTempCom:'2100', CH1Mode:'Active', CH1RoomMode:'Comfort', CH1RoomTempAct:'2040'},
+      {C012:undefined,C016:undefined,C008:undefined,CH1Mode:'Active',CH1RoomMode:'Comfort',CH1RoomTempAct:'2040'}]) {
+    const row={...codedRoom,...extra};
+    const applied={...row,C013:'2170',...(extra.CH1RoomTempCom ? {CH1RoomTempCom:'2170'} : {})};
+    const f=setup([sample(1,row),{FrameType:'DataSent',...applied},sample(11,applied)],[],Co1);f.prime(row);
+    assert.equal(await f.cwu.set('CH1RoomTempCom',21.7),'confirmed');
+    assert.deepEqual(f.posts,[{C013:'2170'}]);
+  }
+});
+
+test('CO1 selects its wire alias from preflight, not the earlier UI report or a caller-provided key', async()=>{
+  for (const [before,next,after,body] of [
+    [room,codedRoom,{...codedRoom,C013:'2170'},{C013:'2170'}],
+    [codedRoom,room,{...room,CH1RoomTempCom:'2170'},{CH1RoomTempCom:'2170'}],
+  ]) {
+    const f=setup([sample(2,next),sample(7,after)],[],Co1);f.prime(before);f.advance(1000);
+    assert.equal(await f.cwu.set('C013',21.7),'unconfirmed');
+    assert.equal(await f.cwu.set('CH1RoomTempCom',21.7),'confirmed');assert.deepEqual(f.posts,[body]);
+  }
+});
+
+test('CO1 rejects ambiguous/stale preflight, invalid targets, modes and missing sensors without a POST',async()=>{
+  for (const patch of [{CH1RoomTempCom:'1980'}, {C013:'',CH1RoomTempCom:'2100'},
+    {C013:'30000'}, {C013:2100}, {C013:'2101'}, {C016:'3'}, {C016:undefined},
+    {C012:'0'}, {C012:null}, {C008:'30000'}, {C008:undefined}]) {
+    const f=setup([sample(2,{...codedRoom,...patch})],[],Co1);f.prime(codedRoom);f.advance(1000);
+    assert.equal(await f.cwu.set('CH1RoomTempCom',21.7),'unconfirmed');assert.deepEqual(f.posts,[],JSON.stringify(patch));
+  }
+  const f=setup(Array.from({length:25},()=>sample(1,codedRoom)),[],Co1);f.prime(codedRoom);f.advance(6000);
+  assert.equal(await f.cwu.set('CH1RoomTempCom',21.7),'unconfirmed');assert.deepEqual(f.posts,[]);
+});
+
+test('CO1 matching numbers in echoes, older frames, changed key, conflict or invalid mode/sensor are not acknowledgements',async()=>{
+  for (const readback of [
+    sec=>({...sample(sec,{...codedRoom,C013:'2170'}),FrameType:'DataSent'}),
+    ()=>sample(1,{...codedRoom,C013:'2170'}),
+    sec=>sample(sec,{...room,CH1RoomTempCom:'2170'}),
+    sec=>sample(sec,{...codedRoom,C013:'2170', CH1RoomTempCom:'2100'}),
+    sec=>sample(sec,{...codedRoom,C013:'2170',C016:'1'}),
+    sec=>sample(sec,{...codedRoom,C013:'2170',C008:'30000'}),
+  ]) {
+    const f=setup([sample(1,codedRoom),...Array.from({length:12},(_,i)=>readback(6+i*5))],[],Co1);f.prime(codedRoom);
+    assert.equal(await f.cwu.set('CH1RoomTempCom',21.7),'unconfirmed');
+    assert.deepEqual(f.posts,[{C013:'2170'}]);
+  }
+});
+
+test('one combined CWU/CO1 transaction takes the coded CO1 wire key only, requires full same-key readback',async()=>{
+  const {setCombined}=require('./cwu');
+  for(const matching of [true,false]){
+    let now=0; const posts=[];
+    const row=sample(1,codedRoom);
+    const client={async read(){return sample(now/1000,now===1000?codedRoom:
+      {...(matching?{...codedRoom,C013:'2190'}:{...room,CH1RoomTempCom:'2190'}),DHWMode:'Still_On'});},
+      async postCombined(body){posts.push({...body});return true;}};
+    const opts={now:()=>now,wait:async ms=>{now+=ms;}};
+    const cwu=new Cwu(client,device,opts),co1=new Co1(client,device,opts);
+    for(const c of [cwu,co1])c.observe(sample(0,codedRoom));now=1000;for(const c of [cwu,co1])c.observe(row);
+    assert.equal(await setCombined([{control:cwu,values:{DHWMode:'Still_On'}},{control:co1,values:{CH1RoomTempCom:21.9}}]),matching?'confirmed':'unconfirmed');
+    assert.deepEqual(posts,[{DHWMode:'Still_On',C013:'2190'}]);
   }
 });

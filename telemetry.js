@@ -57,7 +57,7 @@ const sensors = [
   ['BoilerTempAct', 'Boiler', 0, 100],
   ['WeaTempAct', 'Outdoor', -55, 65],
   ['DHWTempAct', 'CWU', 0, 100],
-  ['CH1RoomTempAct', 'CO1', -20, 65],
+  ['CH1RoomTempAct', 'CO1', -20, 65, { extract: frame => frame.C008 ?? frame.CH1RoomTempAct }],
 ];
 
 // C108 is the second circuit's room sensor in the Timel web panel.
@@ -143,10 +143,10 @@ const cwuDiagnostics = [
     { maxLen: 64, extract: frame => dhwModes.get(frame.DHWMode), clearWhenUnavailable: true }],
 ];
 const co1Diagnostics = [
-  ['CH1MixTempAct', 'CO1 Supply Temperature (°C)', 0, 100],
-  ['CH1MixTempCmd', 'CO1 Supply Target Temperature (°C)', 0, 100],
-  ['CH1MixValueAct', 'CO1 Mixing Valve Opening (%)', 0, 100, { divisor: 1, unit: 'percentage' }],
-  ['CH1RoomTempCom', 'Temperatura komfortowa pokoju CO1 (°C)', 7, 50, { clearWhenUnavailable: true }],
+  ['CH1MixTempAct', 'CO1 Supply Temperature (°C)', 0, 100, { extract: frame => frame.C006 ?? frame.CH1MixTempAct }],
+  ['CH1MixTempCmd', 'CO1 Supply Target Temperature (°C)', 0, 100, { extract: frame => frame.C007 ?? frame.CH1MixTempCmd }],
+  ['CH1MixValueAct', 'CO1 Mixing Valve Opening (%)', 0, 100, { divisor: 1, unit: 'percentage', extract: frame => frame.C001 ?? frame.CH1MixValueAct }],
+  ['CH1RoomTempCom', 'Temperatura komfortowa pokoju CO1 (°C)', 7, 50, { extract: frame => frame.C013 ?? frame.CH1RoomTempCom, clearWhenUnavailable: true }],
 ];
 const readingDefinitions = [...sensors, co2Sensor, ...fuelReadings,
   ...boilerDiagnostics.filter(([field]) => field !== 'BoilerAlarm'), ...cwuDiagnostics, ...co1Diagnostics];

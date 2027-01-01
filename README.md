@@ -7,7 +7,7 @@ Dynamic Homebridge 2.x platform for a Timel SKZP-02S V2.10. Each sensor is a sep
 | Boiler | BoilerTempAct | 0 to 100 |
 | Outdoor (optional) | WeaTempAct | −55 to 65 |
 | CWU (domestic hot water) | DHWTempAct | 0 to 100 |
-| CO1 (room) | CH1RoomTempAct | −20 to 65 |
+| CO1 (room) | C008 / CH1RoomTempAct | −20 to 65 |
 
 Bounds are inclusive plausibility filters chosen for this release, not device specifications. The parser expects a single JSON object with FrameType and the four fields at its top level. It divides integer strings by 100. Invalid/missing fields and all other frames, including DataToSend and DataSent, leave the last accepted field value and timestamp untouched. At startup and after 180 seconds without an accepted sample, temperature reads report a HomeKit communication error and StatusFault becomes active. Freshness uses local receipt time. Repeated old SkzpData returned by the server cannot be distinguished from a new measurement without a validated device timestamp.
 
@@ -139,8 +139,12 @@ and starting or updating the plugin sends no controller commands.
   temperature** (default range 7–30 °C, 0.1 °C steps), not the floor supply temperature.
   Writes require active CO1 in Comfort mode and a valid room reading. No
   switching the circuit off, changing schedules, or editing mixing-valve
-  setpoints. The legacy `CH1RoomTempCom` field matches the official Timel
-  web panel for this frame format on SKZP-02S V2.10.
+  setpoints. On SKZP-02S V2.10 the [Timel web panel](https://e.timel.pl/) reads the
+  coded comfort setpoint `C013` before the legacy `CH1RoomTempCom`.
+  Room temperature and modes can likewise be coded (`C008`, `C012`, `C016`)
+  or named. If both representations disagree, the coded value is displayed,
+  but the control refuses writes. A verified preflight selects **one** wire
+  key; an echo or readback through a different key cannot confirm the write.
 
 Set `cwuMinTemp` / `cwuMaxTemp` and `co1MinTemp` / `co1MaxTemp` in the
 plugin settings to customize the control ranges. The same limits apply
@@ -170,10 +174,10 @@ after two seconds. It sends nothing if no verified advancing reading arrives. Th
 exclusive transport handling still apply. Apple Home immediately presents the
 latest desired value per characteristic. A fixed five-second trailing window
 opens on the first edit; subsequent edits do not restart it. The newest value
-for each field is combined into a batch of supported CWU and legacy CO1
+for each field is combined into a batch of supported CWU and CO1
 fields. CO2 is still sent independently. The panel evidence allows the
 CWU setpoint plus `Stop`, and combined CWU/CO1 requests; arbitrary settings
-and the unverified `C013` alias remain forbidden. A new CWU target is verified
+and writing both CO1 aliases together remain forbidden. A new CWU target is verified
 before sending a separate explicit CWU activation (`Still_On`), as combined
 activation and target writes are not proven atomic. Explicit `Stop` bypasses
 the five-second delay and can include a pending explicit CWU target, never
