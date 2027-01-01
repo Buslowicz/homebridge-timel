@@ -171,7 +171,13 @@ exclusive transport handling still apply. A newer desired value for the same
 characteristic immediately replaces the pending UI value and cancels its
 old readback, not an already-issued POST. Intermediate corrections are
 coalesced; the newest value is sent once after any in-flight POST settles
-and gets its own bounded verification window.
+and gets its own bounded verification window. Distinct supported control
+characteristics can be queued independently, including HomeKit switching CWU
+on followed immediately by a temperature change. Pending UI values are
+independent while the controller transport remains serial; queued requests
+expire if they cannot begin within 65 seconds, and each started request has its
+own 60-second verification deadline. An explicit CWU stop takes precedence
+over confirmation of another command, never replaying an interrupted POST.
 Current heating status follows the controller's pump outputs, not a sensor
 measurement of delivered heat. Existing diagnostic values remain read-only
 and show the controller's actual configured settings even outside the controls' ranges.

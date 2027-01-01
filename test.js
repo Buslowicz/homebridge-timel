@@ -529,7 +529,7 @@ test('all controls expose optimistic values immediately, keep actual telemetry, 
     assert.equal(characteristic.get(),24);
     assert.equal(attempts[0].superseded.aborted,true);
     assert.deepEqual(received,[[field,22]]);
-    if(label==='CWU') await assert.rejects(chars.get(C.Active).set(C.Active.ACTIVE),/unconfirmed/);
+    // The existing supersession sequence concerns only one characteristic.
     await new Promise(resolve=>setTimeout(resolve,300));
     assert.ok(!events.some(([key,value])=>key===targetKey&&value!==24));
     target=21.5;
@@ -579,4 +579,110 @@ test('all controls expose optimistic values immediately, keep actual telemetry, 
     }
     clearTimeout(platform.next);clearTimeout(platform.controlNotifyTimer);
   }
+});
+
+
+// Apple Home commonly writes Active and immediately drags HeatingThresholdTemperature.
+// A slow physical mode response must not make any target write bounce back.
+test('enabling CWU and dragging the target temperature in the same interaction preserves both optimistic values', {timeout:5000}, async () => {
+  let Platform;
+  require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const C = {CurrentTemperature:'current', HeatingThresholdTemperature:'threshold',
+    Active:{ACTIVE:1,INACTIVE:0},CurrentHeaterCoolerState:{INACTIVE:0,IDLE:1,HEATING:2},TargetHeaterCoolerState:{HEAT:1}};
+  const chars=new Map();
+  const notifications=[];
+  const service={setPrimaryService(){},getCharacteristic(key){
+    if(!chars.has(key)) chars.set(key,{props:{perms:['pr','pw','ev']},
+      setProps(p){this.props={...this.props,...p};},onGet(fn){this.get=fn;},onSet(fn){this.set=fn;},
+      updateValue(v){this.value=v;},sendEventNotification(v){notifications.push([key,v]);}});
+    return chars.get(key);
+  }};
+  const api={on(){},hap:{Service:{HeaterCooler:'heatercooler'},Characteristic:C,Perms:{WRITE_RESPONSE:'wr'},
+    HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed',INVALID_VALUE_IN_REQUEST:'invalid'}}};
+  const warnings=[];
+  const p=new Platform({warn:msg=>warnings.push(msg)},{controllerId:'fixture'},api);
+  const sent=[];
+  const completions=[];
+  let mode='Stop'; let target=50; let actual=34;
+  p.cwu={canRequest:()=>true,reported:()=>({target,actual,pump:false,roomMode:'Comfort',circuit:'Active',mode}),async set(field,value,onFrame,options){
+    options.onIssued(); sent.push([field,value]);
+    const result=await new Promise(resolve=>completions.push(resolve));
+    if(result==='confirmed') {if(field==='DHWMode')mode=value;else target=value;}
+    return result;
+  }};
+  p.configureCwu({getService:()=>service},{setHiddenService(){}});
+  const a=chars.get(C.Active), t=chars.get(C.HeatingThresholdTemperature);
+  p.refresh();
+  try {
+    assert.equal(a.get(),0);assert.equal(t.get(),50);
+    assert.equal(await a.set(1),1);
+    assert.equal(await t.set(44.5),44.5);
+    assert.equal(await t.set(46),46);
+    assert.equal(a.get(),1);assert.equal(t.get(),46);assert.equal(t.value,46);
+    assert.deepEqual(sent,[['DHWMode','Still_On']]);
+    p.notifyControlReadback();
+    await new Promise(resolve=>setTimeout(resolve,300));
+    assert.ok(!notifications.some(([key,value])=>key===C.HeatingThresholdTemperature&&value!==46));
+    actual=33.9;p.refresh();assert.equal(t.get(),46);
+    completions.shift()('confirmed'); await Promise.resolve();await Promise.resolve();
+    assert.deepEqual(sent,[['DHWMode','Still_On'],['DHWTempCmd',46]]);
+    assert.equal(t.get(),46);assert.equal(a.get(),1);
+    completions.shift()('confirmed');await p.confirmation;
+    assert.equal(mode,'Still_On');assert.equal(target,46);assert.equal(t.get(),46);
+    assert.deepEqual(warnings,[]);
+  } finally {p.stopped=true; for(const done of completions)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);}
+});
+
+test('independent control requests are serialized and expired ones never reach the controller', async () => {
+  let Platform; require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const api={on(){},hap:{HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed'}}};
+  const warnings=[], sent=[], complete=[];
+  const create=(label)=>({canRequest:()=>true, async set(field,value,onFrame,options){
+    options.onIssued(); sent.push([label,field,value]);return new Promise(resolve=>complete.push(resolve));
+  }});
+  const p=new Platform({warn:m=>warnings.push(m)},{controllerId:'fixture'},api);
+  const cwu=create('CWU'), co1=create('CO1'), co2=create('CO2');
+  const a={},t={},room={},room2={};
+  try {
+    await p.setControl(cwu,'CWU','DHWMode','Still_On',a,1);
+    await p.setControl(cwu,'CWU','DHWTempCmd',46,t,46);
+    await p.setControl(co1,'CO1','CH1RoomTempCom',21,room,21);
+    await p.setControl(co1,'CO1','CH1RoomTempCom',22,room,22);
+    await p.setControl(co2,'CO2','C113',20,room2,20);
+    p.pendingWrites.get(room2).queuedAt-=66000;
+    assert.deepEqual(sent,[['CWU','DHWMode','Still_On']]);
+    assert.equal(p.pendingWrites.get(t).value,46);assert.equal(p.pendingWrites.get(room).value,22);
+    complete.shift()('confirmed'); await new Promise(setImmediate);
+    assert.deepEqual(sent.at(-1),['CWU','DHWTempCmd',46]);
+    complete.shift()('unconfirmed');await new Promise(setImmediate);
+    assert.deepEqual(sent.at(-1),['CO1','CH1RoomTempCom',22]);
+    complete.shift()('confirmed');await p.confirmation;
+    assert.deepEqual(sent,[['CWU','DHWMode','Still_On'],['CWU','DHWTempCmd',46],['CO1','CH1RoomTempCom',22]]);
+    assert.equal(p.pendingWrites.size,0);
+    assert.ok(warnings.some(m=>m.includes('CO2')&&m.includes('expired before sending')));
+  } finally {p.stopped=true; for(const done of complete)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);}
+});
+
+test('explicit CWU stop interrupts verification but never overlaps the prior POST or replays it', async () => {
+  let Platform; require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const api={on(){},hap:{HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed'}}};
+  const sent=[],complete=[];
+  let interrupted;
+  const control={canRequest:()=>true,async set(field,value,onFrame,options){
+    if(field==='DHWTempCmd') interrupted=options.superseded;
+    options.onIssued();sent.push([field,value]);return new Promise(resolve=>complete.push(resolve));
+  }};
+  const p=new Platform({}, {controllerId:'fixture'},api);
+  const active={},target={};
+  try {
+    await p.setControl(control,'CWU','DHWTempCmd',51,target,51);
+    await p.setControl(control,'CWU','DHWMode','Stop',active,0);
+    assert.equal(interrupted.aborted,true);
+    assert.equal(p.pendingWrites.has(target),false);
+    assert.deepEqual(sent,[['DHWTempCmd',51]]);
+    complete.shift()('superseded');await new Promise(setImmediate);
+    assert.deepEqual(sent,[['DHWTempCmd',51],['DHWMode','Stop']]);
+    complete.shift()('confirmed');await p.confirmation;
+    assert.deepEqual(sent,[['DHWTempCmd',51],['DHWMode','Stop']]);
+  } finally {p.stopped=true;for(const done of complete)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);}
 });

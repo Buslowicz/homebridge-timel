@@ -31,7 +31,8 @@ class Platform {
   polling = false;
   controlReadbackUntil = 0;
   controlCharacteristics = new Map();
-  pendingWrite;
+  pendingWrites = new Map();
+  activeWrite;
 
   constructor(log, config, api) {
     Object.assign(this, { log, config, api });
@@ -62,6 +63,7 @@ class Platform {
       this.cwu?.stop();
       this.co1?.stop();
       this.co2?.stop();
+      this.pendingWrites.clear();
       clearInterval(this.timer);
       clearTimeout(this.next);
       clearTimeout(this.controlNotifyTimer);
@@ -191,20 +193,30 @@ class Platform {
   }
 
   async setControl(control, label, field, value, responseCharacteristic, displayValue) {
-    const previous = this.pendingWrite;
-    if (!this.stopped && previous?.characteristic === responseCharacteristic &&
-        previous.value === displayValue) return displayValue;
-    if (this.stopped || (previous && previous.characteristic !== responseCharacteristic) ||
-        !control.canRequest(field, value)) {
-      this.log.warn?.(label + ' command not sent: another control is pending or verified data is unavailable.');
+    const previous = this.pendingWrites.get(responseCharacteristic);
+    if (!this.stopped && previous?.value === displayValue) return displayValue;
+    if (this.stopped || !control.canRequest(field, value)) {
+      this.log.warn?.(`${label} ${field} command not sent: verified data or supported setting unavailable.`);
       throw this.controlUnavailable();
     }
     const request = { control, label, field, target: value, characteristic: responseCharacteristic,
-      value: displayValue, cancellation: new AbortController(), expires: performance.now() + 60000 };
-    // Update desired state before cancelling the old confirmation. No outdated
-    // acknowledgement, refresh or timeout may overwrite the new value.
-    this.pendingWrite = request;
+      value: displayValue, cancellation: new AbortController(), queuedAt: performance.now(),
+      force: !!(previous?.force || previous?.issued), issued: false };
+    // Apple Home can turn a heater on and immediately adjust its temperature.
+    // Keep an independent desired value for each characteristic; never reject
+    // a supported target just because a different field awaits confirmation.
+    this.pendingWrites.set(responseCharacteristic, request);
     previous?.cancellation.abort();
+    // Give an explicit stop priority. Do not retry an interrupted write: its
+    // transport (if issued) still has to settle before the stop POST may run.
+    if (field === 'DHWMode' && value === 'Stop' && this.activeWrite && this.activeWrite.characteristic !== responseCharacteristic) {
+      const active = this.activeWrite;
+      if (this.pendingWrites.get(active.characteristic) === active) {
+        this.pendingWrites.delete(active.characteristic);
+        this.log.warn?.(`${active.label} ${active.field} unconfirmed: interrupted by requested CWU stop.`);
+      }
+      active.cancellation.abort();
+    }
     this.refresh();
     if (!this.writeInProgress) {
       this.writeInProgress = true;
@@ -216,14 +228,21 @@ class Platform {
   }
 
   async confirmControls() {
-    // At most one transport write is in flight. If a superseded command was
-    // issued, send its replacement even when the old reported value matches.
-    let force = false;
+    // The transport remains strictly serial. Each characteristic coalesces its
+    // own corrections; a correction after a possibly issued POST must send
+    // its replacement even if the old reported value still matches.
     try {
-      while (this.pendingWrite && !this.stopped) {
-        const request = this.pendingWrite;
-        const { control, label, field, target } = request;
-        let issued = false;
+      while (this.pendingWrites.size && !this.stopped) {
+        const queued = [...this.pendingWrites.values()];
+        const request = queued.find(item => item.field === 'DHWMode' && item.target === 'Stop') ?? queued[0];
+        const { control, label, field, target, characteristic } = request;
+        if (performance.now() - request.queuedAt > 65000) {
+          this.pendingWrites.delete(characteristic);
+          this.log.warn?.(`${label} ${field} unconfirmed: expired before sending command.`);
+          this.refresh();
+          continue;
+        }
+        this.activeWrite = request;
         let outcome;
         try {
           outcome = await control.set(field, target, (frame, result) => {
@@ -236,25 +255,25 @@ class Platform {
             }
             this.refresh();
           }, {
-            superseded: request.cancellation.signal, force,
-            onIssued: () => { issued = true; },
-            timeoutMs: request.expires - performance.now(),
+            superseded: request.cancellation.signal, force: request.force,
+            onIssued: () => { request.issued = true; },
+            timeoutMs: 60000,
           });
         } catch {
           outcome = 'unconfirmed';
         }
-        if (this.pendingWrite !== request) {
-          force ||= issued;
-          continue;
-        }
+        this.activeWrite = undefined;
+        if (this.pendingWrites.get(characteristic) !== request) continue;
         if (!this.stopped) {
           if (outcome === 'confirmed') this.log.info?.(`${label} ${field} confirmed by controller.`);
           else this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
         }
-        this.pendingWrite = undefined;
+        this.pendingWrites.delete(characteristic);
+        this.refresh();
       }
     } finally {
-      this.pendingWrite = undefined;
+      this.activeWrite = undefined;
+      this.pendingWrites.clear();
       this.writeInProgress = false;
       if (!this.stopped) {
         this.controlReadbackUntil = 0;
@@ -272,7 +291,7 @@ class Platform {
     this.controlNotifyTimer = setTimeout(() => {
       if (this.stopped) return;
       for (const characteristic of [...this.controlCharacteristics.values()].flat()) {
-        if (this.pendingWrite?.characteristic === characteristic) continue;
+        if (this.pendingWrites.has(characteristic)) continue;
         const channel = this.channels.find(c => c.characteristic === characteristic);
         const value = channel?.getValue();
         // Force an event after HomeKit finishes processing the write reply.
@@ -451,8 +470,8 @@ class Platform {
       return value;
     };
     characteristic.onGet(() => {
-      const pending = this.pendingWrite;
-      if (pending?.characteristic === characteristic) return pending.value;
+      const pending = this.pendingWrites.get(characteristic);
+      if (pending) return pending.value;
       return read();
     });
     fault?.onGet(() => Number(getValue() === undefined));
@@ -461,8 +480,8 @@ class Platform {
 
   refresh() {
     for (const channel of this.channels) {
-      const pending = this.pendingWrite;
-      const value = pending?.characteristic === channel.characteristic ? pending.value : channel.getValue();
+      const pending = this.pendingWrites.get(channel.characteristic);
+      const value = pending ? pending.value : channel.getValue();
       if (value === channel.previous) continue;
       channel.previous = value;
       if (value === undefined && channel.clearWhenUnavailable) channel.characteristic.value = null;
