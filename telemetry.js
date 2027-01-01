@@ -2,7 +2,7 @@
 
 const { constants } = require('node:fs');
 const { open } = require('node:fs/promises');
-const { validControlBody, validCombinedControlBody } = require('./cwu');
+const { co1Target, validControlBody, validCombinedControlBody } = require('./cwu');
 const { isAbsolute } = require('node:path');
 
 const maxCredentialsBytes = 4096;
@@ -146,7 +146,7 @@ const co1Diagnostics = [
   ['CH1MixTempAct', 'CO1 Supply Temperature (°C)', 0, 100, { extract: frame => frame.C006 ?? frame.CH1MixTempAct }],
   ['CH1MixTempCmd', 'CO1 Supply Target Temperature (°C)', 0, 100, { extract: frame => frame.C007 ?? frame.CH1MixTempCmd }],
   ['CH1MixValueAct', 'CO1 Mixing Valve Opening (%)', 0, 100, { divisor: 1, unit: 'percentage', extract: frame => frame.C001 ?? frame.CH1MixValueAct }],
-  ['CH1RoomTempCom', 'Temperatura komfortowa pokoju CO1 (°C)', 7, 50, { extract: frame => frame.C013 ?? frame.CH1RoomTempCom, clearWhenUnavailable: true }],
+  ['CH1RoomTempCom', 'Temperatura komfortowa pokoju CO1 (°C)', 7, 50, { extract: frame => frame[co1Target(frame).wireField], clearWhenUnavailable: true }],
 ];
 const readingDefinitions = [...sensors, co2Sensor, ...fuelReadings,
   ...boilerDiagnostics.filter(([field]) => field !== 'BoilerAlarm'), ...cwuDiagnostics, ...co1Diagnostics];

@@ -205,8 +205,8 @@ class Platform {
       return displayValue;
     }
     if (this.stopped || !control.canRequest(field, value)) {
-      const reason = control.writeBlockReason?.() ?? 'verified data or supported setting unavailable';
-      this.log.warn?.(`${label} ${field} command not sent: ${reason}.`);
+      const reason = control.requestBlockReason?.(field, value) ?? 'verified data or supported setting unavailable';
+      this.log.warn?.(`${label} ${field} unconfirmed: command not sent; ${reason}.`);
       throw this.controlUnavailable();
     }
     const now = this.controlNow();
@@ -418,10 +418,13 @@ class Platform {
     });
   }
 
-  bindControlWrite(characteristic, control, label, field, mapValue) {
+  bindControlWrite(characteristic, control, label, field, mapValue, mapDisplay = (_target, input) => input) {
     const { hap } = this.api;
     characteristic.setProps({ perms: [...new Set([...characteristic.props.perms, hap.Perms.WRITE_RESPONSE])] });
-    characteristic.onSet(value => this.setControl(control, label, field, mapValue(value), characteristic, value));
+    characteristic.onSet(value => {
+      const target = mapValue(value);
+      return this.setControl(control, label, field, target, characteristic, mapDisplay(target, value));
+    });
   }
 
   bindControlTemperature(characteristic, control, label, field, range, encode) {
@@ -429,9 +432,13 @@ class Platform {
     characteristic.value = null;
     characteristic.setProps({ minValue: range.min, maxValue: range.max, minStep: 0.1 });
     this.bindControlWrite(characteristic, control, label, field, value => {
-      if (!encode(value, range)) throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
-      return value;
-    });
+      const encoded = encode(value, range);
+      if (!encoded) {
+        this.log.warn?.(`${label} ${field} unconfirmed: requested setpoint outside configured range or invalid precision.`);
+        throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
+      }
+      return Number(encoded) / 100;
+    }, target => target);
   }
 
   bindControlState(control, notifications, readings) {

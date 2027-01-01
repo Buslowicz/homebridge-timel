@@ -749,3 +749,138 @@ test('one combined CWU/CO1 transaction takes the coded CO1 wire key only, requir
     assert.deepEqual(posts,[{DHWMode:'Still_On',C013:'2190'}]);
   }
 });
+
+test('confirmation and no-op comparison use the exact validated wire setpoint instead of an imprecise input float', async () => {
+  for (const [Control,row,logical,wire,requested,encoded] of [
+    [Co1,room,'CH1RoomTempCom','CH1RoomTempCom',21.700000000000003,'2170'],
+    [Co1,codedRoom,'CH1RoomTempCom','C013',21.700000000000003,'2170'],
+    [Co2,{C108:'1840',C112:'1',C113:'1970',C116:'2'},'C113','C113',21.700000000000003,'2170'],
+    [Cwu,base,'DHWTempCmd','DHWTempCmd',48.300000000000004,'4830'],
+  ]) {
+    const changed = {...row,[wire]:encoded};
+    const f=setup([sample(1,row),sample(6,changed)],[],Control);f.prime(row);
+    assert.equal(await f.cwu.set(logical,requested),'confirmed');
+    assert.deepEqual(f.posts,[{[wire]:encoded}]);
+    const g=setup([sample(1,changed)],[],Control);g.prime(changed);
+    assert.equal(await g.cwu.set(logical,requested),'confirmed');
+    assert.deepEqual(g.posts,[]);
+  }
+});
+
+test('setpoint normalization does not change validation or the configured bounds',async()=>{
+  const f=setup([sample(1,codedRoom)],[],Co1,{min:10,max:22});
+  f.prime(codedRoom);
+  for (const bad of [22.000000000000004,9.999999999999998,21.731,'21.7',NaN]) {
+    assert.equal(await f.cwu.set('CH1RoomTempCom',bad),'unconfirmed');
+  }
+  assert.deepEqual(f.posts,[]);
+});
+
+// Sanitized values from the user's advancing SKZP-02S room report. The web
+// panel's C013 and the named controller fields are not synchronized here.
+const legacyOverlay = {
+  DevType:'SKZP-02S V2.10 2018-01-13', CH1RoomTempAct:'2039',
+  CH1RoomTempCom:'1990', CH1RoomTempCmd:'1990', CH1RoomTempEco:'1900',
+  CH1Mode:'Active', CH1RoomMode:'Comfort', C013:'2100',
+  CH1MixTempAct:'2428', CH1MixTempCmd:'2000', CH1MixValueAct:'2',
+  DevStatus:'CZU00000001000', DHWMode:'Stop', DHWTempCmd:'5000', BoilerTempAct:'6510',
+};
+
+test('actual legacy report with corroborated active comfort command ignores differing C013 panel value',async()=>{
+  const applied = {...legacyOverlay,CH1RoomTempCom:'2000',CH1RoomTempCmd:'2000'};
+  const f=setup([sample(1,legacyOverlay),
+    sample(6,{...legacyOverlay,C013:'2000'}),
+    sample(11,{...legacyOverlay,CH1RoomTempCom:'2000'}),
+    sample(16,applied)],[],Co1);
+  f.prime(legacyOverlay);
+  const state=f.cwu.reported();
+  assert.equal(state.actual,20.39);assert.equal(state.target,19.9);assert.equal(state.wireField,'CH1RoomTempCom');
+  assert.equal(await f.cwu.set('CH1RoomTempCom',20),'confirmed');
+  assert.deepEqual(f.posts,[{CH1RoomTempCom:'2000'}]);
+  assert.equal(f.cwu.reported().target,20);
+  assert.equal(f.cwu.now(),16000);
+});
+
+test('legacy overlay requires physical named comfort and effective command in one fresh report',async()=>{
+  for (const patch of [
+    {C013:'2000'}, {CH1RoomTempCom:'2000'}, {CH1RoomTempCmd:'2000'},
+    {CH1RoomTempCom:'2000',CH1RoomTempCmd:undefined,C013:undefined},
+    {CH1RoomTempCom:'2000',CH1RoomTempCmd:'2000',C012:'1'},
+    {CH1RoomTempCom:'2000',CH1RoomTempCmd:'2000',CH1RoomMode:'Economy'},
+  ]) {
+    const f=setup([sample(1,legacyOverlay),...Array.from({length:12},(_,i)=>sample(6+i*5,{...legacyOverlay,...patch}))],[],Co1);
+    f.prime(legacyOverlay);
+    assert.equal(await f.cwu.set('CH1RoomTempCom',20),'unconfirmed',JSON.stringify(patch));
+    assert.deepEqual(f.posts,[{CH1RoomTempCom:'2000'}]);
+  }
+});
+
+test('legacy overlay exception does not authorize writes in ambiguous, missing or malformed effective command frames',async()=>{
+  for (const patch of [
+    {CH1RoomTempCmd:'2000'}, {CH1RoomTempCmd:undefined},
+    {CH1RoomTempCmd:'bad'}, {C013:'bad'}, {C008:'2039'},
+    {C012:'1'}, {C016:'2'}, {CH1RoomTempAct:'30000'},
+    {CH1Mode:'Stop'}, {CH1RoomMode:'Economy'},
+    // Even when the panel value and named target agree, the visible effective
+    // command disproves the claimed physical setpoint.
+    {C013:'1990',CH1RoomTempCmd:'2100'},
+  ]) {
+    const f=setup([sample(1,{...legacyOverlay,...patch})],[],Co1);
+    if(patch.C013==='bad') f.cwu.observe(sample(0,{...legacyOverlay,...patch}));
+    else f.prime({...legacyOverlay,...patch});
+    assert.equal(await f.cwu.set('CH1RoomTempCom',20),'unconfirmed',JSON.stringify(patch));
+    assert.deepEqual(f.posts,[]);
+  }
+});
+
+test('CO1 30s poll discontinuity waits for coherent preflight and never lowers freshness limits',async()=>{
+  const f=setup([],[],Co1);
+  f.prime(legacyOverlay); f.advance(30000);
+  assert.equal(f.cwu.observe(sample(25,legacyOverlay)),'discontinuity');
+  assert.equal(f.cwu.current(),undefined);assert.equal(f.cwu.reported().target,19.9);
+  // A normal five-second trailing batch after the user's edit.
+  f.advance(5000);
+  f.cwu.client.read=async()=>{
+    const sec=f.cwu.now()/1000;
+    return sample(sec < 40 ? 25 : sec,
+      f.posts.length ? {...legacyOverlay,CH1RoomTempCom:'2000',CH1RoomTempCmd:'2000'} : legacyOverlay);
+  };
+  const sent=[];
+  assert.equal(await f.cwu.set('CH1RoomTempCom',20,()=>{}, {onIssued:()=>sent.push(f.cwu.now())}),'confirmed');
+  assert.ok(sent[0]>=42000);
+  assert.deepEqual(f.posts,[{CH1RoomTempCom:'2000'}]);
+});
+
+test('sanitized CO1 failure reasons expose only categories, not report values or identities',async()=>{
+  for(const [changes,reason] of [
+    [{C013:undefined},'missing room comfort setpoint'],
+    [{C013:'raw-secret'},'malformed room comfort setpoint'],
+    [{C016:undefined},'missing or malformed CO1 mode'],
+    [{C016:'1'},'CO1 not active in Comfort mode'],
+    [{C008:'30000'},'missing or malformed CO1 room sensor'],
+    [{CH1RoomTempCom:'1980'},'conflicting coded and legacy CO1 fields'],
+    [{TimeStamp:'bad-secret'},'missing or malformed controller timestamps'],
+  ]){
+    const f=setup([sample(2,{...codedRoom,...changes})],[],Co1);f.prime(codedRoom);f.advance(1000);
+    assert.equal(await f.cwu.set('CH1RoomTempCom',21.7),'unconfirmed');
+    assert.ok(f.cwu.reason.includes(reason),f.cwu.reason);
+    assert.ok(!f.cwu.reason.includes('secret'));assert.deepEqual(f.posts,[]);
+  }
+  const f=setup([sample(1,codedRoom),...Array.from({length:12},(_,i)=>sample(6+i*5,{...codedRoom,C013:'secret'}))],[],Co1);
+  f.prime(codedRoom);assert.equal(await f.cwu.set('CH1RoomTempCom',21.7),'unconfirmed');
+  assert.ok(f.cwu.reason.includes('malformed room comfort setpoint'));assert.ok(!f.cwu.reason.includes('secret'));
+  assert.deepEqual(f.posts,[{C013:'2170'}]);
+});
+
+test('legacy overlay command cannot switch to an uncorroborated alias at preflight',async()=>{
+  for(const updated of [
+    {...legacyOverlay,CH1RoomTempCmd:undefined,C013:'1990'},
+    {...codedRoom},
+    {...legacyOverlay,CH1RoomTempCmd:undefined,C013:undefined},
+  ]) {
+    const f=setup([sample(2,updated)],[],Co1);f.prime(legacyOverlay);f.advance(1000);
+    assert.equal(await f.cwu.set('CH1RoomTempCom',20),'unconfirmed');
+    assert.deepEqual(f.posts,[]);
+    assert.ok(f.cwu.reason.includes('legacy CO1 effective setpoint not corroborated'));
+  }
+});

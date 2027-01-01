@@ -803,3 +803,11 @@ test('CO1 coded telemetry appears under stable HomeKit identities and diagnostic
   r.accept({...frame,C013:'',CH1RoomTempCom:'1990'},4);
   assert.equal(r.get('CH1RoomTempCom',5),undefined);
 });
+
+test('CO1 diagnostics use the physical named setpoint only for the corroborated legacy report',()=>{
+  const r=new Readings(), legacy={...frame,DevType:'SKZP-02S V2.10 2018-01-13',CH1Mode:'Active',CH1RoomMode:'Comfort',
+    CH1RoomTempAct:'2039',CH1RoomTempCom:'1990',CH1RoomTempCmd:'1990',C013:'2100'};
+  r.accept(legacy,0); assert.equal(r.get('CH1RoomTempCom',1),19.9);
+  r.accept({...legacy, CH1RoomTempCmd:'2000'},2); assert.equal(r.get('CH1RoomTempCom',3),21);
+  r.accept({...legacy, C012:'1'},4); assert.equal(r.get('CH1RoomTempCom',5),21);
+});

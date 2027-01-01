@@ -67,8 +67,32 @@ function roomProfile(targetField, transport, roomFields) {
     roomFields,
   };
 }
-// Coded fields win on reads in Timel's panel; a conflicting legacy value
-// still makes it unsafe to write. Select the wire key only after preflight.
+// Coded fields win by default. Some older SKZP-02S controllers also report
+// an independent C013 cloud-panel value. Use the actual named setting only
+// with positive evidence from the controller's effective comfort command.
+function supportedController(frame) {
+  return typeof frame?.DevType === 'string' &&
+    /^SKZP-02S[ _-]+V?2\.10(?:[ _-]+\d{4}-\d{2}-\d{2})?$/i.test(frame.DevType.trim());
+}
+function validComfortRaw(raw) {
+  return typeof raw === 'string' && /^\d{1,5}$/.test(raw) &&
+    comfortCommand(Number(raw) / 100, co1Bounds) === raw;
+}
+function roomSensor(raw) {
+  return typeof raw === 'string' && /^-?\d{1,5}$/.test(raw) && Number(raw) >= -2000 && Number(raw) <= 6500
+    ? Number(raw) / 100 : undefined;
+}
+function co1Target(frame) {
+  const hasCodedTarget = frame.C013 != null;
+  const legacyMode = supportedController(frame) && frame.C008 == null && frame.C012 == null && frame.C016 == null &&
+    frame.CH1Mode === 'Active' && frame.CH1RoomMode === 'Comfort';
+  const legacyAuthority = legacyMode && roomSensor(frame.CH1RoomTempAct) !== undefined &&
+    validComfortRaw(frame.CH1RoomTempCom) && frame.CH1RoomTempCmd === frame.CH1RoomTempCom &&
+    (!hasCodedTarget || validComfortRaw(frame.C013));
+  const legacyMismatch = legacyMode && frame.CH1RoomTempCmd != null && !legacyAuthority;
+  const wireField = hasCodedTarget && !legacyAuthority ? codedComfortField : comfortField;
+  return { wireField, legacyAuthority, legacyMismatch };
+}
 const circuitModes = new Map([['0', 'Stop'], ['1', 'Active'], ['2', 'Timer']]);
 const roomModes = new Map([['0', 'Off'], ['1', 'Economy'], ['2', 'Comfort'], ['3', 'Timer']]);
 function co1Mode(raw, codes) {
@@ -79,13 +103,13 @@ function aliasesAgree(a, b, decode = x => x) {
   return a == null || b == null || decode(a) === decode(b);
 }
 const co1Base = roomProfile(comfortField, 'postCo1', frame => {
-  const wireField = frame[codedComfortField] != null ? codedComfortField : comfortField;
+  const target = co1Target(frame);
   return {
     raw: frame.C008 ?? frame.CH1RoomTempAct, pumpIndex: 10,
     circuit: co1Mode(frame.C012 ?? frame.CH1Mode, circuitModes),
     roomMode: co1Mode(frame.C016 ?? frame.CH1RoomMode, roomModes),
-    wireField,
-    consistent: aliasesAgree(frame.C013, frame[comfortField]) &&
+    ...target,
+    consistent: !target.legacyMismatch && (target.legacyAuthority || aliasesAgree(frame.C013, frame[comfortField])) &&
       aliasesAgree(frame.C008, frame.CH1RoomTempAct) &&
       aliasesAgree(frame.C012, frame.CH1Mode, x => co1Mode(x, circuitModes)) &&
       aliasesAgree(frame.C016, frame.CH1RoomMode, x => co1Mode(x, roomModes)),
@@ -93,11 +117,20 @@ const co1Base = roomProfile(comfortField, 'postCo1', frame => {
 });
 const co1Profile = {
   ...co1Base,
-  same: (a, b) => co1Base.same(a, b) && a.wireField === b.wireField && a.consistent === b.consistent,
+  same: (a, b) => co1Base.same(a, b) && a.wireField === b.wireField && a.consistent === b.consistent &&
+    a.legacyAuthority === b.legacyAuthority && a.legacyMismatch === b.legacyMismatch,
   canWrite: state => state.consistent && co1Base.canWrite(state) && !!comfortCommand(state.target, co1Bounds),
-  writeBlockReason: state => state?.consistent === false ? 'conflicting coded and legacy CO1 fields; read-only' : undefined,
+  writeBlockReason(state) {
+    if (state.circuit === undefined || state.roomMode === undefined) return 'missing or malformed CO1 mode';
+    if (state.circuit !== 'Active' || state.roomMode !== 'Comfort') return 'CO1 not active in Comfort mode';
+    if (state.actual === undefined) return 'missing or malformed CO1 room sensor';
+    if (state.legacyMismatch) return 'legacy CO1 effective setpoint not corroborated; read-only';
+    if (!state.consistent) return 'conflicting coded and legacy CO1 fields; read-only';
+    if (!comfortCommand(state.target, co1Bounds)) return 'unsupported CO1 stored setpoint precision';
+  },
   matches(actual, expected) {
-    return this.canWrite(actual) && actual.wireField === expected.wireField && co1Base.matches(actual, expected);
+    return this.canWrite(actual) && actual.wireField === expected.wireField &&
+      (!expected.legacyAuthority || actual.legacyAuthority) && co1Base.matches(actual, expected);
   },
   wireBody: (body, baseline) => ({ [baseline.wireField]: body[comfortField] }),
 };
@@ -147,16 +180,17 @@ const modes = new Set(['Stop', 'Still_On']);
 function targetCommand(value, range = defaultCwuRange) { return encodeTarget(value, range, 100); }
 function comfortCommand(value, range = defaultCo1Range) { return encodeTarget(value, range, 10); }
 
-function parseFrame(frame, device, profile) {
-  if (frame?.FrameType !== 'SkzpData' || frame.DevId !== device ||
-      typeof frame.DevType !== 'string' || !/^SKZP-02S[ _-]+V?2\.10(?:[ _-]+\d{4}-\d{2}-\d{2})?$/i.test(frame.DevType.trim())) return;
+function parseFrame(frame, device, profile, invalid) {
+  const reject = reason => { invalid(reason); };
+  if (frame?.FrameType !== 'SkzpData') return reject('missing or unsupported controller frame type');
+  if (frame.DevId !== device || !supportedController(frame)) return reject('unsupported controller report');
   const time = typeof frame.TimeStamp === 'string' &&
     /^([01]\d|2[0-3])-([0-5]\d)-([0-5]\d)$/.exec(frame.TimeStamp);
   const uptime = typeof frame.UpTime === 'string' &&
     /^(\d{1,5})d([01]?\d|2[0-3])h([0-5]?\d)m([0-5]?\d)s$/.exec(frame.UpTime);
   const number = (raw, min, max) => typeof raw === 'string' && /^\d{1,5}$/.test(raw) &&
     Number(raw) >= min && Number(raw) <= max;
-  if (!time || !uptime) return;
+  if (!time || !uptime) return reject('missing or malformed controller timestamps');
   const seconds = ([, h, m, s]) => Number(h) * 3600 + Number(m) * 60 + Number(s);
   const moment = { clock: seconds(time), uptime: Number(uptime[1]) * 86400 + seconds(uptime.slice(1)) };
   // Legacy status packs actuator outputs after the two three-digit percentages.
@@ -166,17 +200,19 @@ function parseFrame(frame, device, profile) {
   if (profile.roomFields) {
     const fields = profile.roomFields(frame);
     const rawTarget = frame[fields?.wireField ?? profile.targetField];
-    if (!fields || !number(rawTarget, minComfort * 100, 5000)) return;
+    if (!fields) return reject('missing or malformed room report');
+    if (!number(rawTarget, minComfort * 100, 5000)) return reject(rawTarget == null ?
+      'missing room comfort setpoint' : 'malformed room comfort setpoint');
     const { raw, roomMode, circuit, pumpIndex } = fields;
-    const actual = typeof raw === 'string' && /^-?\d{1,5}$/.test(raw) && Number(raw) >= -2000 && Number(raw) <= 6500
-      ? Number(raw) / 100 : undefined;
+    const actual = roomSensor(raw);
     return { ...moment, actual, target: Number(rawTarget) / 100, roomMode, circuit,
-      ...(fields.wireField ? { wireField: fields.wireField, consistent: fields.consistent } : {}),
+      ...(fields.wireField ? { wireField: fields.wireField, consistent: fields.consistent,
+        legacyAuthority: fields.legacyAuthority, legacyMismatch: fields.legacyMismatch } : {}),
       pump: status ? status[pumpIndex] === '1' : undefined };
   }
   if (typeof frame.DHWMode !== 'string' || !/^[A-Za-z_0-9]{1,24}$/.test(frame.DHWMode) ||
       !number(frame.DHWTempCmd, minTarget * 100, controllerReadMax * 100) ||
-      !number(frame.DHWTempAct, 0, 10000) || !number(frame.BoilerTempAct, 0, 10000)) return;
+      !number(frame.DHWTempAct, 0, 10000) || !number(frame.BoilerTempAct, 0, 10000)) return reject('missing or malformed CWU setting or sensor');
   return { ...moment, actual: Number(frame.DHWTempAct) / 100, target: Number(frame.DHWTempCmd) / 100, mode: frame.DHWMode, pump: status ? status[12] === "1" : undefined };
 }
 
@@ -200,12 +236,13 @@ class VerifiedControl {
 
   observe(frame) {
     if (frame?.FrameType === 'DataToSend' || frame?.FrameType === 'DataSent') return 'echo';
-    const parsed = parseFrame(frame, this.device, this.profile);
+    const parsed = parseFrame(frame, this.device, this.profile, reason => { this.invalidReason = reason; });
     if (!parsed) {
       this.verified = undefined;
       this.latestReport = undefined;
       return 'invalid';
     }
+    this.invalidReason = undefined;
     const next = { ...parsed, received: this.now() };
     const old = this.anchor;
     const previous = this.latestReport;
@@ -246,7 +283,17 @@ class VerifiedControl {
   }
 
   writeBlockReason(state = this.current() ?? this.reported()) {
-    return this.profile.writeBlockReason?.(state);
+    if (this.shutdown.signal.aborted) return 'controller shutdown';
+    if (!state) return this.invalidReason ?? (this.latestReport ? 'stale controller report' : 'no controller report');
+    return this.profile.writeBlockReason?.(state) ??
+      (!this.profile.canWrite(state) ? 'controller mode or sensor does not permit this setting' : undefined);
+  }
+
+  requestBlockReason(field, value) {
+    if (!this.profile.command(field, value, this.range)) return 'unsupported or out-of-range requested setting';
+    const baseline = this.current() ?? this.reported();
+    return this.writeBlockReason(baseline) ??
+      (!this.profile.allowed(baseline, field, value, this.range) ? 'stored setpoint is outside the configured range' : undefined);
   }
 
   canRequest(field, value) {
@@ -284,7 +331,8 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
   const plans = groups.map(({control, values}) => {
     const entries = values && typeof values === 'object' && !Array.isArray(values) ? Object.entries(values) : [];
     const body = Object.fromEntries(entries.flatMap(([field, value]) => Object.entries(control.profile.command(field, value, control.range) ?? {})));
-    return {control, entries, body};
+    const requiresLegacyAuthority = (control.current() ?? control.reported())?.legacyAuthority === true;
+    return {control, entries, body, requiresLegacyAuthority};
   });
   const labels = new Set(controls.map(control => control.profile.label));
   const ranges = Object.fromEntries(controls.map(control => [control.profile.label, control.range]));
@@ -294,6 +342,12 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
       plans.some(({control, entries, body}) => !entries.length || entries.length !== Object.keys(body).length ||
         !validControlBody(control.profile.label, body, control.range) || !entries.every(([field, value]) => control.canSet(field, value))) ||
       (controls.length > 1 && !validCombinedControlBody(logicalBody, ranges, labels))) {
+    for (const {control, entries} of plans) {
+      for (const [field, value] of entries) {
+        const reason = control.requestBlockReason(field, value);
+        if (reason) return unconfirmed(control.profile.label + ': ' + reason);
+      }
+    }
     return unconfirmed('no verified supported setting or another command is in progress');
   }
   for (const control of controls) { control.reason = undefined; control.busy = true; }
@@ -315,7 +369,9 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
       const outcomes = await read();
       if (superseded?.aborted) return 'superseded';
       if (signal.aborted || !outcomes || primary.now() > preflightEnd || timeoutMs < 15000) return unconfirmed('preflight deadline expired');
-      if (controls.some(control => outcomes.get(control) === 'invalid' || !control.reported())) return unconfirmed('preflight has no supported controller report');
+      const invalid = controls.find(control => outcomes.get(control) === 'invalid' || !control.reported());
+      if (invalid) return unconfirmed('preflight: ' + invalid.profile.label + ': ' +
+        (invalid.writeBlockReason() ?? 'no supported controller report'));
       let ready = true;
       for (const plan of plans) {
         const {control} = plan;
@@ -324,8 +380,11 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
         if (!candidate || !(result === 'fresh' || (result === 'duplicate' && control.now() - candidate.received <= control.profile.timing.duplicateAge))) {
           ready = false; continue;
         }
-        if (!control.profile.canWrite(candidate)) return unconfirmed('preflight: ' +
+        if (!control.profile.canWrite(candidate)) return unconfirmed('preflight: ' + control.profile.label + ': ' +
           (control.writeBlockReason(candidate) ?? 'controller mode or sensor does not permit this setting'));
+        if (plan.requiresLegacyAuthority && !candidate.legacyAuthority) {
+          return unconfirmed('preflight: legacy CO1 effective setpoint not corroborated');
+        }
         plan.baseline = candidate;
       }
       if (ready) break;
@@ -333,8 +392,11 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
       await pause(2000);
     }
     for (const plan of plans) {
-      const { control, entries, baseline } = plan;
-      plan.expected = entries.reduce((state, [field, value]) => control.profile.expected(state, field, value), baseline);
+      const { control, entries, baseline, body } = plan;
+      // HAP can supply e.g. 21.700000000000003. Compare with the validated
+      // value that will actually be sent, not the floating-point input.
+      plan.expected = entries.reduce((state, [field, value]) =>
+        control.profile.expected(state, field, typeof value === 'number' ? Number(body[field]) / 100 : value), baseline);
       if (!entries.every(([field, value]) => control.profile.allowed(baseline, field, value, control.range))) return unconfirmed('stored setpoint is outside the configured range');
       plan.issuedAt = control.now();
     }
@@ -356,6 +418,7 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
         await primary.client.postCombined(body, deadline)) === true;
     } catch { /* a lost response may still mean some or all fields applied */ }
     if (superseded?.aborted) return 'superseded';
+    let readbackReason = 'no fresh confirming controller frame';
     let nextReadAt = primary.now() + primary.readbackIntervalMs;
     while (!signal.aborted && primary.now() - started < timeoutMs) {
       const remaining = timeoutMs - (primary.now() - started);
@@ -364,16 +427,28 @@ async function setCombined(groups, onFrame = () => {}, options = {}) {
       const readStarted = primary.now();
       try {
         const outcomes = await read();
-        if (outcomes && plans.every(({control, entries, baseline, expected, issuedAt}) => {
-          const actual = control.current();
-          const afterSend = actual && actual.uptime - baseline.uptime > Math.floor((issuedAt - baseline.received) / 1000);
-          return outcomes.get(control) === 'fresh' && afterSend && entries.every(([field]) => control.profile.matches(actual, expected, field));
-        })) return 'confirmed';
-      } catch { /* transient errors do not extend the deadline */ }
+        if (outcomes) {
+          const failures = [];
+          for (const {control, entries, baseline, expected, issuedAt} of plans) {
+            const actual = control.current();
+            const afterSend = actual && actual.uptime - baseline.uptime > Math.floor((issuedAt - baseline.received) / 1000);
+            const outcome = outcomes.get(control);
+            if (outcome === 'fresh' && afterSend && entries.every(([field]) => control.profile.matches(actual, expected, field))) continue;
+            const reason = outcome === 'invalid' ? control.invalidReason :
+              outcome !== 'fresh' || !afterSend ? 'no fresh confirming controller frame' :
+              control.writeBlockReason(actual) ??
+              (expected.legacyAuthority && !actual.legacyAuthority ? 'legacy CO1 effective setpoint not corroborated' :
+              expected.wireField && actual.wireField !== expected.wireField ? 'CO1 wire alias changed' : 'controller reported a different setting');
+            failures.push(control.profile.label + ': ' + reason);
+          }
+          if (!failures.length) return 'confirmed';
+          readbackReason = failures.join('; ');
+        }
+      } catch { readbackReason = 'readback unavailable'; /* transient errors do not extend the deadline */ }
       finally { nextReadAt = Math.max(readStarted + primary.readbackIntervalMs, primary.now()); }
     }
     if (superseded?.aborted) return 'superseded';
-    return unconfirmed(acknowledged ? 'no matching controller frame within 60 seconds' : 'command not confirmed within 60 seconds');
+    return unconfirmed((acknowledged ? 'no matching controller frame within 60 seconds' : 'command not confirmed within 60 seconds') + ': ' + readbackReason);
   } catch {
     return superseded?.aborted ? 'superseded' : unconfirmed('readback unavailable');
   } finally {
@@ -393,4 +468,4 @@ class Co2 extends VerifiedControl {
   constructor(client, device, options) { super(client, device, co2Profile, options?.range ?? defaultCo1Range, options); }
 }
 
-module.exports = { Cwu, Co1, Co2, co2ComfortField, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges, validControlBody, validCombinedControlBody, setCombined };
+module.exports = { co1Target, Cwu, Co1, Co2, co2ComfortField, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges, validControlBody, validCombinedControlBody, setCombined };

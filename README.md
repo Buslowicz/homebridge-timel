@@ -142,9 +142,20 @@ and starting or updating the plugin sends no controller commands.
   setpoints. On SKZP-02S V2.10 the [Timel web panel](https://e.timel.pl/) reads the
   coded comfort setpoint `C013` before the legacy `CH1RoomTempCom`.
   Room temperature and modes can likewise be coded (`C008`, `C012`, `C016`)
-  or named. If both representations disagree, the coded value is displayed,
-  but the control refuses writes. A verified preflight selects **one** wire
-  key; an echo or readback through a different key cannot confirm the write.
+  or named. Normally, a disagreement between the two representations is
+  read-only. There is one narrowly scoped exception for a legacy SKZP-02S
+  V2.10 report with no coded CO1 modes or room sensor: the named active
+  Comfort mode, a valid named room sensor and equal valid
+  `CH1RoomTempCom` / `CH1RoomTempCmd` prove the controller's actual
+  room comfort target. The controller's named value is then used by HomeKit
+  and diagnostics even if the independent cloud-panel `C013` value differs.
+  A verified preflight selects **one** wire key; in this legacy case the
+  plugin writes only `CH1RoomTempCom`, waits for both named settings to
+  agree with the requested value in a new verified Comfort-mode frame and
+  does not alter `C013`. The web panel may therefore show a separate,
+  stale setting. This exception is based on the observed controller
+  report, not a live write test. Ambiguous authority is still read-only;
+  an echo or readback through a different key cannot confirm the write.
 
 Set `cwuMinTemp` / `cwuMaxTemp` and `co1MinTemp` / `co1MaxTemp` in the
 plugin settings to customize the control ranges. The same limits apply
@@ -177,7 +188,7 @@ opens on the first edit; subsequent edits do not restart it. The newest value
 for each field is combined into a batch of supported CWU and CO1
 fields. CO2 is still sent independently. The panel evidence allows the
 CWU setpoint plus `Stop`, and combined CWU/CO1 requests; arbitrary settings
-and writing both CO1 aliases together remain forbidden. A new CWU target is verified
+and writing both CO1 aliases together remain forbidden. Decimal setpoints are normalized to their validated wire values before optimistic display and confirmation. A new CWU target is verified
 before sending a separate explicit CWU activation (`Still_On`), as combined
 activation and target writes are not proven atomic. Explicit `Stop` bypasses
 the five-second delay and can include a pending explicit CWU target, never
