@@ -532,3 +532,60 @@ test('a correction back to the currently reported value still sends a fresh comm
   assert.equal(await cwu.set('DHWTempCmd',47,()=>{},{force:true}),'confirmed');
   assert.deepEqual(posts,[{DHWTempCmd:'4700'}]);
 });
+
+test('delayed controller snapshots do not bounce CWU or CO1 before the next verifiable preflight', async () => {
+  for (const [Control, data, field, target] of [[Cwu, base, 'DHWTempCmd', 49], [Co1, room, 'CH1RoomTempCom', 22]]) {
+    // The cloud serves the previous frame for several seconds after the tap.
+    const fixture = setup([], [], Control);
+    fixture.prime(data);
+    fixture.advance(13000);
+    const {cwu, posts} = fixture;
+    cwu.client.read = async () => {
+      const sec = Math.floor(cwu.now() / 1000);
+      if (sec < 21) return sample(1, data);
+      return sample(sec, posts.length ? {...data, [field]: String(target * 100)} : data);
+    };
+    assert.equal(await cwu.set(field,target), 'confirmed');
+    assert.deepEqual(posts,[{[field]: String(target * 100)}]);
+    assert.equal(cwu.reported().target,target);
+  }
+});
+
+test('after loss of continuity wait for two coherent advancing samples, not merely a valid-looking report', async () => {
+  for (const [Control, data, field, target] of [[Cwu, base, 'DHWTempCmd', 49], [Co1, room, 'CH1RoomTempCom', 22]]) {
+    const {cwu,prime,advance,posts} = setup([], [], Control);
+    prime(data); advance(30000);
+    assert.equal(cwu.observe(sample(16, data)), 'discontinuity');
+    cwu.client.read = async () => {
+      const sec = Math.floor(cwu.now() / 1000);
+      if (sec < 47) return sample(16, data);
+      return sample(sec - 15, posts.length ? {...data, [field]: String(target * 100)} : data);
+    };
+    const sentAt=[];
+    assert.equal(await cwu.set(field,target,()=>{}, {onIssued:()=>sentAt.push(cwu.now())}), 'confirmed');
+    assert.ok(sentAt[0] >= 47000);
+    assert.deepEqual(posts,[{[field]: String(target * 100)}]);
+  }
+});
+
+test('preflight rejects indefinite duplicates/echoes and a fresh but incompatible mode without a POST', async () => {
+  for (const [Control, data, field, target, unsupported] of [[Cwu,base,'DHWTempCmd',49,{DHWMode:'Timer'}], [Co1,room,'CH1RoomTempCom',22,{CH1RoomMode:'Timer'}]]) {
+    for (const scenario of ['duplicate','echo','unsupported','wrong-device']) {
+      const {cwu,prime,advance,posts} = setup([],[],Control);
+      prime(data); advance(13000);
+      cwu.client.read = async () => scenario === 'echo' ? {FrameType:'DataSent'} :
+          scenario === 'unsupported' ? sample(14,{...data,...unsupported}) :
+          sample(1,scenario === 'wrong-device' ? {...data, DevId:'not-the-fixture'} : data);
+      assert.equal(await cwu.set(field,target),'unconfirmed');
+      assert.deepEqual(posts,[]);
+      assert.ok(cwu.now() <= 54000);
+    }
+  }
+});
+
+test('a slow preflight cannot consume the confirmation reserve and still send a command', async () => {
+  const {cwu,prime,advance,posts} = setup(); prime();
+  cwu.client.read = async () => { advance(42000); return sample(43); };
+  assert.equal(await cwu.set('DHWTempCmd',49),'unconfirmed');
+  assert.deepEqual(posts,[]);
+});

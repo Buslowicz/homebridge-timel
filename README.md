@@ -164,8 +164,9 @@ unconfirmed command and returns to real controller state (or unavailable
 if no fresh state exists). There is no automatic command replay. The last structurally valid advancing report can be displayed for up to
 90 seconds, independently of verified write readiness. Duplicates cannot
 extend that display indefinitely. If continuity is not established yet,
-preflight tries to obtain fresh verified frames for up to 10 seconds before
-sending anything. The strict timestamp checks, configured range guards and
+preflight uses read-only requests every two seconds for up to 40 seconds
+within the same 60-second deadline, instead of giving up on a cached response
+after two seconds. It sends nothing if no verified advancing reading arrives. The strict timestamp checks, configured range guards and
 exclusive transport handling still apply. A newer desired value for the same
 characteristic immediately replaces the pending UI value and cancels its
 old readback, not an already-issued POST. Intermediate corrections are

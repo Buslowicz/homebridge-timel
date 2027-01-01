@@ -232,25 +232,25 @@ class VerifiedControl {
     };
     const pause = async ms => this.wait(ms, undefined, { signal });
     try {
-      let preflight = await read();
       const { duplicateAge } = this.profile.timing;
-      while (preflight === 'duplicate' && this.current() &&
-          this.now() - this.current().received > duplicateAge &&
-          !signal.aborted && this.now() - started < 2000) {
-        await pause(400);
-        preflight = await read();
-      }
-      // A structurally valid report can be displayed before continuity is
-      // established, but no POST goes out until strict verification succeeds.
-      while (!this.current() && this.reported() && !signal.aborted && this.now() - started < 10000) {
+      // A 30 s ordinary poll can meet the same cloud snapshot again on a tap.
+      // Keep the desired HomeKit value while waiting for proof; never make a
+      // stale duplicate fresher, relax the clock check, or send on an echo.
+      const preflightEnd = started + Math.max(0, Math.min(40000, timeoutMs - 15000));
+      let baseline;
+      for (;;) {
+        const preflight = await read();
+        if (superseded?.aborted) return 'superseded';
+        if (signal.aborted || preflight === 'expired' || this.now() > preflightEnd || timeoutMs < 15000) return unconfirmed('preflight deadline expired');
+        if (preflight === 'invalid' || !this.reported()) return unconfirmed('preflight has no supported controller report');
+        const candidate = this.current();
+        if (candidate && (preflight === 'fresh' || (preflight === 'duplicate' && this.now() - candidate.received <= duplicateAge))) {
+          if (!this.profile.canWrite(candidate)) return unconfirmed('preflight: controller mode or sensor does not permit this setting');
+          baseline = candidate;
+          break;
+        }
+        if (this.now() + 2000 > preflightEnd) return unconfirmed('preflight: no timely advancing controller frames; command not sent');
         await pause(2000);
-        preflight = await read();
-      }
-      const baseline = this.current();
-      if (superseded?.aborted) return 'superseded';
-      if (!baseline || !this.profile.canWrite(baseline) || signal.aborted ||
-          (preflight !== 'fresh' && !(preflight === 'duplicate' && this.now() - baseline.received <= duplicateAge))) {
-        return unconfirmed('preflight did not confirm a recent reading and supported mode');
       }
       const expected = this.profile.expected(baseline, field, value);
       if (!force && this.profile.same(expected, baseline)) return 'confirmed';
