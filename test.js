@@ -484,6 +484,7 @@ test('all controls expose optimistic values immediately, keep actual telemetry, 
   for (const [label,field] of [['CO1','CH1RoomTempCom'],['CO2','C113'],['CWU','DHWTempCmd']]) {
     chars.clear(); events.length=0; warnings.length=0;
     const platform = new Platform({warn:message=>warnings.push(message)},{controllerId:'fixture'},api);
+    platform.controlWindowMs=0;
     let target=21; let result='confirmed'; let mode='Stop';
     let complete;
     const received = [];
@@ -601,6 +602,7 @@ test('enabling CWU and dragging the target temperature in the same interaction p
     HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed',INVALID_VALUE_IN_REQUEST:'invalid'}}};
   const warnings=[];
   const p=new Platform({warn:msg=>warnings.push(msg)},{controllerId:'fixture'},api);
+  let now=0;p.controlNow=()=>now;
   const sent=[];
   const completions=[];
   let mode='Stop'; let target=50; let actual=34;
@@ -619,48 +621,55 @@ test('enabling CWU and dragging the target temperature in the same interaction p
     assert.equal(await t.set(44.5),44.5);
     assert.equal(await t.set(46),46);
     assert.equal(a.get(),1);assert.equal(t.get(),46);assert.equal(t.value,46);
-    assert.deepEqual(sent,[['DHWMode','Still_On']]);
+    assert.deepEqual(sent,[]);
+    now=4999;p.scheduleControls();assert.deepEqual(sent,[]);
+    now=5000;p.scheduleControls();assert.deepEqual(sent,[['DHWTempCmd',46]]);
     p.notifyControlReadback();
     await new Promise(resolve=>setTimeout(resolve,300));
     assert.ok(!notifications.some(([key,value])=>key===C.HeatingThresholdTemperature&&value!==46));
     actual=33.9;p.refresh();assert.equal(t.get(),46);
     completions.shift()('confirmed'); await Promise.resolve();await Promise.resolve();
-    assert.deepEqual(sent,[['DHWMode','Still_On'],['DHWTempCmd',46]]);
+    assert.deepEqual(sent,[['DHWTempCmd',46],['DHWMode','Still_On']]);
     assert.equal(t.get(),46);assert.equal(a.get(),1);
     completions.shift()('confirmed');await p.confirmation;
     assert.equal(mode,'Still_On');assert.equal(target,46);assert.equal(t.get(),46);
     assert.deepEqual(warnings,[]);
-  } finally {p.stopped=true; for(const done of completions)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);}
+  } finally {p.stopped=true; for(const done of completions)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
 });
 
-test('independent control requests are serialized and expired ones never reach the controller', async () => {
+test('independent requests coalesce in a fixed five-second window; expired ones never reach transport', async () => {
   let Platform; require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
   const api={on(){},hap:{HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed'}}};
   const warnings=[], sent=[], complete=[];
-  const create=(label)=>({canRequest:()=>true, async set(field,value,onFrame,options){
-    options.onIssued(); sent.push([label,field,value]);return new Promise(resolve=>complete.push(resolve));
-  }});
+  const create=()=>({canRequest:()=>true});
   const p=new Platform({warn:m=>warnings.push(m)},{controllerId:'fixture'},api);
-  const cwu=create('CWU'), co1=create('CO1'), co2=create('CO2');
+  let now=0;p.controlNow=()=>now;
+  p.writeBatch=async (requests,onFrame,options)=>{
+    options.onIssued();sent.push(Object.fromEntries(requests.map(r=>[r.field,r.target])));
+    return new Promise(resolve=>complete.push(resolve));
+  };
+  const cwu=create(), co1=create(), co2=create();
   const a={},t={},room={},room2={};
   try {
     await p.setControl(cwu,'CWU','DHWMode','Still_On',a,1);
-    await p.setControl(cwu,'CWU','DHWTempCmd',46,t,46);
-    await p.setControl(co1,'CO1','CH1RoomTempCom',21,room,21);
-    await p.setControl(co1,'CO1','CH1RoomTempCom',22,room,22);
+    now=1000;await p.setControl(cwu,'CWU','DHWTempCmd',46,t,46);
+    now=2000;await p.setControl(co1,'CO1','CH1RoomTempCom',21,room,21);
+    now=4000;await p.setControl(co1,'CO1','CH1RoomTempCom',22,room,22);
     await p.setControl(co2,'CO2','C113',20,room2,20);
     p.pendingWrites.get(room2).queuedAt-=66000;
-    assert.deepEqual(sent,[['CWU','DHWMode','Still_On']]);
-    assert.equal(p.pendingWrites.get(t).value,46);assert.equal(p.pendingWrites.get(room).value,22);
+    assert.deepEqual(sent,[]);
+    now=4999;p.scheduleControls();assert.deepEqual(sent,[]);
+    now=5000;p.scheduleControls();
+    // Set target first (possibly with CO1), but never unproven Heat+target.
+    assert.deepEqual(sent,[{DHWTempCmd:46,CH1RoomTempCom:22}]);
     complete.shift()('confirmed'); await new Promise(setImmediate);
-    assert.deepEqual(sent.at(-1),['CWU','DHWTempCmd',46]);
-    complete.shift()('unconfirmed');await new Promise(setImmediate);
-    assert.deepEqual(sent.at(-1),['CO1','CH1RoomTempCom',22]);
+    assert.deepEqual(sent.at(-1),{DHWMode:'Still_On'});
     complete.shift()('confirmed');await p.confirmation;
-    assert.deepEqual(sent,[['CWU','DHWMode','Still_On'],['CWU','DHWTempCmd',46],['CO1','CH1RoomTempCom',22]]);
     assert.equal(p.pendingWrites.size,0);
     assert.ok(warnings.some(m=>m.includes('CO2')&&m.includes('expired before sending')));
-  } finally {p.stopped=true; for(const done of complete)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);}
+    assert.equal(p.idleSyncDue,34000);
+    assert.equal(p.nextPollDue,34000);
+  } finally {p.stopped=true; for(const done of complete)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
 });
 
 test('explicit CWU stop interrupts verification but never overlaps the prior POST or replays it', async () => {
@@ -673,6 +682,7 @@ test('explicit CWU stop interrupts verification but never overlaps the prior POS
     options.onIssued();sent.push([field,value]);return new Promise(resolve=>complete.push(resolve));
   }};
   const p=new Platform({}, {controllerId:'fixture'},api);
+  p.controlWindowMs=0;
   const active={},target={};
   try {
     await p.setControl(control,'CWU','DHWTempCmd',51,target,51);
@@ -684,5 +694,102 @@ test('explicit CWU stop interrupts verification but never overlaps the prior POS
     assert.deepEqual(sent,[['DHWTempCmd',51],['DHWMode','Stop']]);
     complete.shift()('confirmed');await p.confirmation;
     assert.deepEqual(sent,[['DHWTempCmd',51],['DHWMode','Stop']]);
-  } finally {p.stopped=true;for(const done of complete)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);}
+  } finally {p.stopped=true;for(const done of complete)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
+});
+
+test('a newer edit during a multi-field POST preserves the other field and starts its own fixed window',async()=>{
+  let Platform; require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const api={on(){},hap:{HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed'}}};
+  const p=new Platform({}, {controllerId:'fixture'},api);
+  let now=0;p.controlNow=()=>now;
+  const sent=[],finish=[],signals=[];
+  p.writeBatch=async (requests,onFrame,options)=>{options.onIssued();signals.push(options.superseded);sent.push(Object.fromEntries(requests.map(r=>[r.field,r.target])));return new Promise(resolve=>finish.push(resolve));};
+  const cwu={canRequest:()=>true},co1={canRequest:()=>true};const t={},room={};
+  try {
+    await p.setControl(cwu,'CWU','DHWTempCmd',48,t,48);
+    await p.setControl(co1,'CO1','CH1RoomTempCom',21,room,21);
+    now=5000;p.scheduleControls();assert.deepEqual(sent,[{DHWTempCmd:48,CH1RoomTempCom:21}]);
+    now=6000;await p.setControl(cwu,'CWU','DHWTempCmd',49,t,49);
+    now=7000;await p.setControl(cwu,'CWU','DHWTempCmd',50,t,50);
+    assert.equal(signals[0].aborted,false);assert.equal(p.pendingWrites.get(t).value,50);assert.equal(p.pendingWrites.get(room).value,21);
+    now=8000;finish.shift()('confirmed');await new Promise(setImmediate);assert.equal(p.pendingWrites.has(room),false);
+    assert.equal(p.pendingWrites.get(t).value,50);assert.equal(sent.length,1);
+    now=10999;p.scheduleControls();assert.equal(sent.length,1);
+    now=11000;p.scheduleControls();assert.deepEqual(sent.at(-1),{DHWTempCmd:50});
+    finish.shift()('confirmed');await p.confirmation;assert.equal(p.pendingWrites.size,0);
+    assert.equal(p.idleSyncDue,37000);assert.equal(p.nextPollDue,37000);
+  }finally{p.stopped=true; for(const done of finish)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
+});
+
+test('explicit Stop flushes only its CWU target immediately and independent CO1 keeps its normal window',async()=>{
+  let Platform; require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const api={on(){},hap:{HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed'}}};
+  const p=new Platform({}, {controllerId:'fixture'},api);
+  let now=0;p.controlNow=()=>now;const sent=[],finish=[];
+  p.writeBatch=async (requests,onFrame,options)=>{options.onIssued();sent.push(Object.fromEntries(requests.map(r=>[r.field,r.target])));return new Promise(resolve=>finish.push(resolve));};
+  const cwu={canRequest:()=>true},co1={canRequest:()=>true};const t={},a={},room={};
+  try {
+    await p.setControl(cwu,'CWU','DHWTempCmd',50,t,50);
+    await p.setControl(co1,'CO1','CH1RoomTempCom',21,room,21);
+    now=2000;await p.setControl(cwu,'CWU','DHWMode','Stop',a,0);
+    assert.deepEqual(sent,[{DHWTempCmd:50,DHWMode:'Stop'}]);
+    now=3000;finish.shift()('confirmed');await new Promise(setImmediate);assert.equal(sent.length,1);assert.ok(p.pendingWrites.has(room));
+    now=5000;p.scheduleControls();assert.deepEqual(sent.at(-1),{CH1RoomTempCom:21});finish.shift()('confirmed');await p.confirmation;
+  }finally{p.stopped=true;for(const done of finish)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
+});
+
+test('unconfirmed new temperature never triggers queued CWU activation',async()=>{
+  let Platform;require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const api={on(){},hap:{HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed'}}};
+  const events=[];const p=new Platform({warn:x=>events.push(x)}, {controllerId:'fixture'},api);
+  let now=0;p.controlNow=()=>now;const sent=[],finish=[];
+  p.writeBatch=async(requests,onFrame,options)=>{options.onIssued();sent.push(requests.map(r=>r.field));return new Promise(resolve=>finish.push(resolve));};
+  const control={canRequest:()=>true},a={},t={};
+  try{await p.setControl(control,'CWU','DHWMode','Still_On',a,1);await p.setControl(control,'CWU','DHWTempCmd',50,t,50);
+    now=5000;p.scheduleControls();assert.deepEqual(sent,[['DHWTempCmd']]);finish.shift()('unconfirmed');await p.confirmation;
+    assert.deepEqual(sent,[['DHWTempCmd']]);assert.equal(p.pendingWrites.size,0);assert.ok(events.some(e=>e.includes('activation cancelled')));
+  }finally{p.stopped=true;for(const done of finish)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
+});
+
+test('a full idle sync is read-only, does not overlap a batch, and is due 30 seconds from the last edit',async()=>{
+  let Platform;require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const api={on(){},hap:{HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed'}}};
+  const p=new Platform({}, {controllerId:'fixture'},api);
+  let now=0;p.controlNow=()=>now;let reads=0,completeRead;const sent=[],finish=[];
+  const report={target:50,mode:'Stop'};
+  p.cwu={canRequest:()=>true,observe:()=> 'fresh',reported:()=>report};
+  p.client={async read(){reads++;if(reads===1)await new Promise(resolve=>completeRead=resolve);return {FrameType:'SkzpData'};}};
+  p.writeBatch=async(requests,onFrame,options)=>{options.onIssued();sent.push(requests.map(r=>r.target));return new Promise(resolve=>finish.push(resolve));};
+  const target={};
+  try {
+    const poll=p.poll();while(!completeRead)await Promise.resolve();
+    await p.setControl(p.cwu,'CWU','DHWTempCmd',51,target,51);
+    now=5000;p.scheduleControls();assert.equal(sent.length,0);assert.equal(reads,1);
+    completeRead();await poll;assert.deepEqual(sent,[[51]]);await p.poll();assert.equal(reads,1);
+    now=10000;finish.shift()('confirmed');await p.confirmation;
+    assert.equal(p.nextPollDue,30000);assert.equal(p.idleSyncDue,30000);
+    now=30000;await p.poll();assert.equal(reads,2);assert.equal(p.idleSyncDue,60000);assert.deepEqual(sent,[[51]]);
+    assert.equal(p.nextPollDue,60000);
+    now=60000;await p.poll();assert.equal(reads,3);assert.equal(p.idleSyncDue,90000);
+    now=70000;await p.setControl(p.cwu,'CWU','DHWTempCmd',52,target,52);
+    assert.equal(p.idleSyncDue,100000);assert.equal(p.nextPollDue,100000);
+    now=75000;p.scheduleControls();assert.deepEqual(sent,[[51],[52]]);
+    now=76000;finish.shift()('confirmed');await p.confirmation;
+    assert.equal(p.nextPollDue,100000);assert.equal(reads,3);
+    now=100000;await p.poll();assert.equal(reads,4);assert.equal(p.idleSyncDue,130000);
+  }finally{p.stopped=true;for(const done of finish)done('unconfirmed');clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
+});
+
+test('a single non-emergency edit never invokes transport on the leading edge',async()=>{
+  let Platform;require('./index')({registerPlatform(_plugin,_alias,klass){Platform=klass;}});
+  const api={on(){},hap:{HapStatusError:Error,HAPStatus:{SERVICE_COMMUNICATION_FAILURE:'unconfirmed'}}};
+  const p=new Platform({}, {controllerId:'fixture'},api);
+  let now=0;p.controlNow=()=>now;const attempts=[];
+  const control={canRequest:()=>true,async set(field,value,onFrame,options){options.onIssued();attempts.push([field,value]);return 'confirmed';}};
+  const t={};
+  try {await p.setControl(control,'CWU','DHWTempCmd',48,t,48);assert.deepEqual(attempts,[]);
+    now=4999;await p.setControl(control,'CWU','DHWTempCmd',49,t,49);assert.deepEqual(attempts,[]);
+    now=5000;p.scheduleControls();await p.confirmation;
+    assert.deepEqual(attempts,[['DHWTempCmd',49]]);
+  }finally{p.stopped=true;clearTimeout(p.next);clearTimeout(p.controlNotifyTimer);clearTimeout(p.controlFlushTimer);}
 });

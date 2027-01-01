@@ -167,17 +167,34 @@ extend that display indefinitely. If continuity is not established yet,
 preflight uses read-only requests every two seconds for up to 40 seconds
 within the same 60-second deadline, instead of giving up on a cached response
 after two seconds. It sends nothing if no verified advancing reading arrives. The strict timestamp checks, configured range guards and
-exclusive transport handling still apply. A newer desired value for the same
-characteristic immediately replaces the pending UI value and cancels its
-old readback, not an already-issued POST. Intermediate corrections are
-coalesced; the newest value is sent once after any in-flight POST settles
-and gets its own bounded verification window. Distinct supported control
-characteristics can be queued independently, including HomeKit switching CWU
-on followed immediately by a temperature change. Pending UI values are
-independent while the controller transport remains serial; queued requests
-expire if they cannot begin within 65 seconds, and each started request has its
-own 60-second verification deadline. An explicit CWU stop takes precedence
-over confirmation of another command, never replaying an interrupted POST.
+exclusive transport handling still apply. Apple Home immediately presents the
+latest desired value per characteristic. A fixed five-second trailing window
+opens on the first edit; subsequent edits do not restart it. The newest value
+for each field is combined into a batch of supported CWU and legacy CO1
+fields. CO2 is still sent independently. The panel evidence allows the
+CWU setpoint plus `Stop`, and combined CWU/CO1 requests; arbitrary settings
+and the unverified `C013` alias remain forbidden. A new CWU target is verified
+before sending a separate explicit CWU activation (`Still_On`), as combined
+activation and target writes are not proven atomic. Explicit `Stop` bypasses
+the five-second delay and can include a pending explicit CWU target, never
+waiting for a different circuit's readiness.
+
+Each batch uses one serial POST, with confirmation of every requested field
+in the same independently advancing controller frame. Partial application,
+missing acknowledgements, mismatched modes and stale frames are not success
+and do not cause automatic retries. New edits arriving during an issued batch
+remain pending and are never overwritten by its readback; the old verification
+continues for its unchanged fields. Queued settings expire if they cannot
+begin within 65 seconds. An explicit Stop interrupts confirmation of another
+command without cancelling an already-issued transport or replaying it.
+
+Full telemetry/setting reads recur every 30 seconds when idle. Accepted user
+interactions reset that idle interval; verification reads are independent and
+do not reset it. If the idle interval falls due during an active POST/readback,
+the full read is deferred until the serial operation settles. Pending values
+remain optimistic during reads and diagnostics always reflect real telemetry.
+Network backoff still applies; no parallel full fetch or automatic settings
+write is triggered by the idle sync.
 Current heating status follows the controller's pump outputs, not a sensor
 measurement of delivered heat. Existing diagnostic values remain read-only
 and show the controller's actual configured settings even outside the controls' ranges.

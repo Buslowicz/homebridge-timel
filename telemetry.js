@@ -2,7 +2,7 @@
 
 const { constants } = require('node:fs');
 const { open } = require('node:fs/promises');
-const { validControlBody } = require('./cwu');
+const { validControlBody, validCombinedControlBody } = require('./cwu');
 const { isAbsolute } = require('node:path');
 
 const maxCredentialsBytes = 4096;
@@ -238,6 +238,13 @@ class TimelClient {
 
   async postCo2(body, signal) {
     return this.#postValidatedControl(body, signal, 'CO2', this.#ranges?.co2, this.#co2Enabled);
+  }
+
+  async postCombined(body, signal) {
+    const enabled = new Set([...(this.#cwuEnabled ? ['CWU'] : []), ...(this.#co1Enabled ? ['CO1'] : [])]);
+    const ranges = { CWU: this.#ranges?.cwu, CO1: this.#ranges?.co1 };
+    if (!this.#token || !validCombinedControlBody(body, ranges, enabled)) throw Error('Combined write unavailable');
+    return this.#postControl(body, signal);
   }
 
   async #postValidatedControl(body, signal, label, range, enabled) {

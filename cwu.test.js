@@ -143,7 +143,8 @@ test('transport is off by default and opt-in sends only the authenticated CWU fi
   assert.equal(calls.length, 0);
   const client = make(true);
   await client.read();
-  await assert.rejects(client.postCwu({ DHWMode: 'Stop', DHWTempCmd: '4700' }));
+  await assert.rejects(client.postCwu({ DHWMode: 'Still_On', DHWTempCmd: '4700' }));
+  await assert.rejects(client.postCwu({ DHWMode: 'Stop', DHWTempCmd: '6100' }));
   for (const invalid of ['6001', '6100', '8500', 'NaN', '1900']) {
     await assert.rejects(client.postCwu({ DHWTempCmd: invalid }));
   }
@@ -400,7 +401,7 @@ test('shared transport guard allows only each enabled profile’s exact field an
     assert.equal(await client[method](body),true);
     for(const [other,foreign] of commands) if(other!==method) await assert.rejects(client[method](foreign));
     const [field]=Object.keys(body);
-    for(const invalid of [{[field]:Number(body[field])},{[field]:`0${body[field]}`},{...body,DHWMode:'Stop'},null]) {
+    for(const invalid of [{[field]:Number(body[field])},{[field]:`0${body[field]}`},{...body,DHWMode:'Still_On'},null]) {
       await assert.rejects(client[method](invalid));
     }
   }
@@ -588,4 +589,84 @@ test('a slow preflight cannot consume the confirmation reserve and still send a 
   cwu.client.read = async () => { advance(42000); return sample(43); };
   assert.equal(await cwu.set('DHWTempCmd',49),'unconfirmed');
   assert.deepEqual(posts,[]);
+});
+
+test('documented CWU Stop and setpoint are a single exact POST and both must appear in one advancing readback', async () => {
+  const running={DHWMode:'Still_On',DHWTempCmd:'4800'};
+  const desired={DHWTempCmd:50,DHWMode:'Stop'};
+  const encoded={DHWTempCmd:'5000',DHWMode:'Stop'};
+  for(const partial of [{DHWTempCmd:'5000'},{DHWMode:'Stop'}]) {
+    const f=setup([sample(1,running),sample(6,{...running,...partial}),sample(11,{...running,...encoded})]);
+    f.prime(running);
+    assert.equal(await f.cwu.setBatch(desired),'confirmed');
+    assert.deepEqual(f.posts,[encoded]);
+    assert.equal(f.cwu.now(),11000);
+    assert.equal(f.cwu.current().target,50);assert.equal(f.cwu.current().mode,'Stop');
+    const g=setup([sample(1,running),...Array.from({length:11},(_,i)=>sample(6+i*5,{...running,...partial}))]);
+    g.prime(running);
+    assert.equal(await g.cwu.setBatch(desired),'unconfirmed');assert.deepEqual(g.posts,[encoded]);
+  }
+});
+
+test('guard rejects unverified activation batches, foreign fields, invalid values and disabled transport', async () => {
+  for(const fields of [{DHWTempCmd:50,DHWMode:'Still_On'}, {DHWTempCmd:61,DHWMode:'Stop'}, {DHWTempCmd:50,DHWMode:'Stop',BoilerTempCmd:70}, {DHWTempCmd:50,CH1RoomTempCom:21}]) {
+    const f=setup([sample(1)]);f.prime();assert.equal(await f.cwu.setBatch(fields),'unconfirmed');assert.deepEqual(f.posts,[]);
+  }
+  const f=setup([sample(1,room)],[],Co1);f.prime(room);
+  assert.equal(await f.cwu.setBatch({CH1RoomTempCom:22,DHWTempCmd:50}),'unconfirmed');assert.deepEqual(f.posts,[]);
+  const calls=[];
+  const env={TIMEL_EMAIL:'fixture@example.invalid',TIMEL_PASSWORD:'fixture'};
+  const request=async(url,options)=>{calls.push({url,...options});return Response.json(url.endsWith('/login')?{token:'fixture'}:base);};
+  const both={DHWTempCmd:'5000',DHWMode:'Stop'};
+  const writer=new TimelClient(device,env,request,undefined,true,true,temperatureRanges(),true);
+  await writer.read();
+  assert.equal(await writer.postCwu(both),true);
+  assert.deepEqual(JSON.parse(calls.at(-1).body),both);
+  await assert.rejects(writer.postCo1(both));await assert.rejects(writer.postCo2(both));
+  const readOnly=new TimelClient(device,env,request,undefined,false,true,temperatureRanges(),true);await readOnly.read();
+  const before=calls.length;await assert.rejects(readOnly.postCwu(both));assert.equal(calls.length,before);
+});
+
+test('cross-circuit batch uses only evidenced writable keys and requires simultaneous fresh confirmation', async () => {
+  const {setCombined}=require('./cwu');
+  const initial={...base,...room,DHWTempCmd:'5000',DHWMode:'Stop'};
+  const expected={DHWMode:'Still_On',CH1RoomTempCom:'1990'};
+  for(const partial of ['none','mode-only','room-only','alternating','bad-alias']) {
+    let now=0;const posts=[];
+    const client={async read(){
+      const sec=Math.floor(now/1000);
+      if(!posts.length)return sample(sec,initial);
+      const changes=partial==='none'?expected:partial==='mode-only'?{DHWMode:'Still_On'}:partial==='room-only'?{CH1RoomTempCom:'1990'}:partial==='bad-alias'?{...expected,C013:'1980'}:
+        sec%10===6?{DHWMode:'Still_On'}:{CH1RoomTempCom:'1990'};
+      return sample(sec,{...initial,...changes});
+    },async postCombined(body,signal){assert.ok(signal instanceof AbortSignal);posts.push(body);return true;}};
+    const options={now:()=>now,wait:async ms=>{now+=ms;}};
+    const cwu=new Cwu(client,device,options),co1=new Co1(client,device,options);
+    for(const c of [cwu,co1])assert.equal(c.observe(sample(0,initial)),'seed');now=1000;
+    for(const c of [cwu,co1])assert.equal(c.observe(sample(1,initial)),'fresh');
+    const result=await setCombined([{control:cwu,values:{DHWMode:'Still_On'}},{control:co1,values:{CH1RoomTempCom:19.9}}]);
+    assert.equal(result,partial==='none'?'confirmed':'unconfirmed');assert.deepEqual(posts,[expected]);
+    assert.equal(cwu.busy,false);assert.equal(co1.busy,false);
+  }
+});
+
+test('combined transport independently enforces opt-in, ranges and the exact cross-circuit allowlist', async()=>{
+  const calls=[];
+  const env={TIMEL_EMAIL:'fixture@example.invalid',TIMEL_PASSWORD:'fixture'};
+  const request=async(url,options)=>{calls.push({url,...options});return Response.json(url.endsWith('/login')?{token:'fixture'}:base);};
+  const expected={DHWMode:'Still_On',CH1RoomTempCom:'1990'};
+  const ranges=temperatureRanges({co1MinTemp:10,co1MaxTemp:24});
+  for(const [cwuEnabled,co1Enabled] of [[true,true],[false,true],[true,false]]) {
+    const writer=new TimelClient(device,env,request,undefined,cwuEnabled,co1Enabled,ranges,true);await writer.read();
+    const before=calls.length;
+    if(cwuEnabled&&co1Enabled){
+      assert.equal(await writer.postCombined(expected),true);
+      assert.deepEqual(JSON.parse(calls.at(-1).body),expected);
+      assert.equal(await writer.postCombined({DHWTempCmd:'5000',CH1RoomTempCom:'1990'}),true);
+    } else {await assert.rejects(writer.postCombined(expected));assert.equal(calls.length,before);}
+    for(const invalid of [{...expected,C013:'1980'},{...expected,C113:'1990'},{...expected,DHWTempCmd:'5000'},
+      {...expected,CH1RoomTempCom:'2490'},{...expected,CH1RoomTempCom:1990},{...expected,BoilerTempCmd:'5000'}, {DHWMode:'Still_On'},null]) {
+      const before=calls.length;await assert.rejects(writer.postCombined(invalid));assert.equal(calls.length,before);
+    }
+  }
 });

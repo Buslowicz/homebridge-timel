@@ -33,6 +33,7 @@ function temperatureRanges(config = {}, warn) {
   };
 }
 const cwuProfile = {
+  label: 'CWU',
   timing: { duplicateAge: 12000 },
   same: (a, b) => a.mode === b.mode && a.target === b.target,
   canWrite: ({ mode }) => modes.has(mode),
@@ -48,6 +49,7 @@ const cwuProfile = {
 };
 function roomProfile(targetField, transport, roomFields) {
   return {
+    label: targetField === comfortField ? 'CO1' : 'CO2',
     timing: { duplicateAge: 5000 },
     same: (a, b) => a.roomMode === b.roomMode && a.circuit === b.circuit && a.target === b.target,
     matches: (actual, expected) => actual.circuit === expected.circuit && actual.roomMode === expected.roomMode && actual.target === expected.target,
@@ -83,12 +85,28 @@ const controlProfiles = Object.freeze({ CWU: cwuProfile, CO1: co1Profile, CO2: c
 function validControlBody(label, body, range) {
   if (!Object.hasOwn(controlProfiles, label) || !body || typeof body !== 'object') return false;
   const keys = Object.keys(body);
-  if (keys.length !== 1) return false;
-  const [field] = keys;
-  const raw = body[field];
-  if (typeof raw !== 'string') return false;
-  const value = field === 'DHWMode' ? raw : Number(raw) / 100;
-  return controlProfiles[label].command(field, value, range)?.[field] === raw;
+  // The actual Timel web panel sends this exact two-field Stop payload.
+  // No evidence establishes atomic activation or arbitrary cross-circuit writes.
+  if (keys.length !== 1 && !(label === 'CWU' && keys.length === 2 &&
+      Object.hasOwn(body, 'DHWTempCmd') && body.DHWMode === 'Stop' && Object.hasOwn(body, 'DHWMode'))) return false;
+  return keys.every(field => {
+    const raw = body[field];
+    if (typeof raw !== 'string') return false;
+    const value = field === 'DHWMode' ? raw : Number(raw) / 100;
+    return controlProfiles[label].command(field, value, range)?.[field] === raw;
+  });
+}
+// Permit only the already validated writable CWU and legacy CO1 keys
+// evidenced together in the web panel. CO2 and unverified aliases stay out.
+function validCombinedControlBody(body, ranges, enabled) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !enabled.has('CWU') || !enabled.has('CO1')) return false;
+  const groups = { CWU: [], CO1: [] };
+  for (const [field, raw] of Object.entries(body)) {
+    if (field === 'DHWMode' || field === 'DHWTempCmd') groups.CWU.push([field, raw]);
+    else if (field === comfortField) groups.CO1.push([field, raw]);
+    else return false;
+  }
+  return Object.entries(groups).every(([label, entries]) => entries.length && validControlBody(label, Object.fromEntries(entries), ranges[label]));
 }
 const controllerReadMax = cwuBounds.max;
 const maxAge = 45_000;
@@ -207,94 +225,116 @@ class VerifiedControl {
     return !this.busy && this.canRequest(field, value);
   }
 
-  async set(field, value, onFrame = () => {}, {
-    superseded, force = false, onIssued = () => {}, timeoutMs = this.timeoutMs
-  } = {}) {
-    const unconfirmed = reason => {
-      this.reason = reason;
-      return 'unconfirmed';
-    };
-    if (superseded?.aborted) return 'superseded';
-    if (timeoutMs <= 0 || !this.canSet(field, value)) return unconfirmed('no verified supported setting or another command is in progress');
-    this.reason = undefined;
-    this.busy = true;
-    const started = this.now();
-    const writeSignal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(Math.ceil(timeoutMs))]);
-    const signal = superseded ? AbortSignal.any([writeSignal, superseded]) : writeSignal;
-    const read = async () => {
-      // Bound each request independently while respecting the overall deadline.
-      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
-      const frame = await this.client.read({ signal: requestSignal, recoverAuth: false });
-      if (signal.aborted || this.now() - started >= timeoutMs) return 'expired';
-      const result = this.observe(frame);
-      onFrame(frame, result);
-      return result;
-    };
-    const pause = async ms => this.wait(ms, undefined, { signal });
-    try {
-      const { duplicateAge } = this.profile.timing;
-      // A 30 s ordinary poll can meet the same cloud snapshot again on a tap.
-      // Keep the desired HomeKit value while waiting for proof; never make a
-      // stale duplicate fresher, relax the clock check, or send on an echo.
-      const preflightEnd = started + Math.max(0, Math.min(40000, timeoutMs - 15000));
-      let baseline;
-      for (;;) {
-        const preflight = await read();
-        if (superseded?.aborted) return 'superseded';
-        if (signal.aborted || preflight === 'expired' || this.now() > preflightEnd || timeoutMs < 15000) return unconfirmed('preflight deadline expired');
-        if (preflight === 'invalid' || !this.reported()) return unconfirmed('preflight has no supported controller report');
-        const candidate = this.current();
-        if (candidate && (preflight === 'fresh' || (preflight === 'duplicate' && this.now() - candidate.received <= duplicateAge))) {
-          if (!this.profile.canWrite(candidate)) return unconfirmed('preflight: controller mode or sensor does not permit this setting');
-          baseline = candidate;
-          break;
-        }
-        if (this.now() + 2000 > preflightEnd) return unconfirmed('preflight: no timely advancing controller frames; command not sent');
-        await pause(2000);
-      }
-      const expected = this.profile.expected(baseline, field, value);
-      if (!force && this.profile.same(expected, baseline)) return 'confirmed';
-      if (!this.profile.allowed(baseline, field, value, this.range)) return unconfirmed('stored setpoint is outside the configured range');
-      const issuedAt = this.now();
-      const body = this.profile.command(field, value, this.range);
-      // One command only: delayed snapshots are not permission to resend.
-      let acknowledged = false;
-      try {
-        // Never cancel an in-flight POST merely because the user corrected
-        // the desired state. The next POST waits for this request to settle.
-        onIssued();
-        acknowledged = await this.profile.send(this.client, body,
-          AbortSignal.any([writeSignal, AbortSignal.timeout(8000)])) === true;
-      } catch {
-        // A lost response may still mean the controller accepted the command.
-      }
+  set(field, value, onFrame, options) {
+    return this.setBatch({ [field]: value }, onFrame, options);
+  }
+
+  setBatch(values, onFrame = () => {}, options) {
+    return setCombined([{ control: this, values }], (frame, outcomes) => onFrame(frame, outcomes.get(this)), options);
+  }
+}
+
+// One verified, serialized transaction, even for multiple opted-in controls.
+// A full frame from the shared client must independently prove every field.
+async function setCombined(groups, onFrame = () => {}, options = {}) {
+  if (!Array.isArray(groups) || !groups.length) return 'unconfirmed';
+  const controls = groups.map(group => group.control);
+  const primary = controls[0];
+  const { superseded, force = false, onIssued = () => {}, timeoutMs = primary.timeoutMs } = options;
+  const unconfirmed = reason => {
+    for (const control of controls) control.reason = reason;
+    return 'unconfirmed';
+  };
+  if (superseded?.aborted) return 'superseded';
+  const plans = groups.map(({control, values}) => {
+    const entries = values && typeof values === 'object' && !Array.isArray(values) ? Object.entries(values) : [];
+    const body = Object.fromEntries(entries.flatMap(([field, value]) => Object.entries(control.profile.command(field, value, control.range) ?? {})));
+    return {control, entries, body};
+  });
+  const labels = new Set(controls.map(control => control.profile.label));
+  const ranges = Object.fromEntries(controls.map(control => [control.profile.label, control.range]));
+  const body = Object.assign({}, ...plans.map(plan => plan.body));
+  if (timeoutMs <= 0 || labels.size !== controls.length ||
+      controls.some(control => control.client !== primary.client || control.device !== primary.device) ||
+      plans.some(({control, entries, body}) => !entries.length || entries.length !== Object.keys(body).length ||
+        !validControlBody(control.profile.label, body, control.range) || !entries.every(([field, value]) => control.canSet(field, value))) ||
+      (controls.length > 1 && !validCombinedControlBody(body, ranges, labels))) {
+    return unconfirmed('no verified supported setting or another command is in progress');
+  }
+  for (const control of controls) { control.reason = undefined; control.busy = true; }
+  const started = primary.now();
+  const writeSignal = AbortSignal.any([...controls.map(control => control.shutdown.signal), AbortSignal.timeout(Math.ceil(timeoutMs))]);
+  const signal = superseded ? AbortSignal.any([writeSignal, superseded]) : writeSignal;
+  const read = async () => {
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+    const frame = await primary.client.read({ signal: requestSignal, recoverAuth: false });
+    if (signal.aborted || primary.now() - started >= timeoutMs) return;
+    const outcomes = new Map(controls.map(control => [control, control.observe(frame)]));
+    onFrame(frame, outcomes);
+    return outcomes;
+  };
+  const pause = async ms => primary.wait(ms, undefined, { signal });
+  try {
+    const preflightEnd = started + Math.max(0, Math.min(40000, timeoutMs - 15000));
+    for (;;) {
+      const outcomes = await read();
       if (superseded?.aborted) return 'superseded';
-      let nextReadAt = this.now() + this.readbackIntervalMs;
-      while (!signal.aborted && this.now() - started < timeoutMs) {
-        const remaining = timeoutMs - (this.now() - started);
-        await pause(Math.min(Math.max(0, nextReadAt - this.now()), remaining));
-        if (signal.aborted || this.now() - started >= timeoutMs) break;
-        const readStarted = this.now();
-        try {
-          const result = await read();
-          if (result !== 'fresh') continue;
-          const actual = this.current();
-          const afterSend = actual && actual.uptime - baseline.uptime >
-            Math.floor((issuedAt - baseline.received) / 1000);
-          if (afterSend && this.profile.matches(actual, expected, field)) return 'confirmed';
-        } catch {
-          // Keep the pending display until the deadline despite transient read errors.
-        } finally {
-          nextReadAt = Math.max(readStarted + this.readbackIntervalMs, this.now());
+      if (signal.aborted || !outcomes || primary.now() > preflightEnd || timeoutMs < 15000) return unconfirmed('preflight deadline expired');
+      if (controls.some(control => outcomes.get(control) === 'invalid' || !control.reported())) return unconfirmed('preflight has no supported controller report');
+      let ready = true;
+      for (const plan of plans) {
+        const {control} = plan;
+        const result = outcomes.get(control);
+        const candidate = control.current();
+        if (!candidate || !(result === 'fresh' || (result === 'duplicate' && control.now() - candidate.received <= control.profile.timing.duplicateAge))) {
+          ready = false; continue;
         }
+        if (!control.profile.canWrite(candidate)) return unconfirmed('preflight: controller mode or sensor does not permit this setting');
+        plan.baseline = candidate;
       }
-      if (superseded?.aborted) return 'superseded';
-      return unconfirmed(acknowledged ? 'no matching controller frame within 60 seconds' : 'command not confirmed within 60 seconds');
-    } catch {
-      return superseded?.aborted ? 'superseded' : unconfirmed('readback unavailable');
-    } finally {
-      this.busy = false;
+      if (ready) break;
+      if (primary.now() + 2000 > preflightEnd) return unconfirmed('preflight: no timely advancing controller frames; command not sent');
+      await pause(2000);
     }
+    for (const plan of plans) {
+      const { control, entries, baseline } = plan;
+      plan.expected = entries.reduce((state, [field, value]) => control.profile.expected(state, field, value), baseline);
+      if (!entries.every(([field, value]) => control.profile.allowed(baseline, field, value, control.range))) return unconfirmed('stored setpoint is outside the configured range');
+      plan.issuedAt = control.now();
+    }
+    if (!force && plans.every(({control, expected, baseline}) => control.profile.same(expected, baseline))) return 'confirmed';
+    let acknowledged = false;
+    try {
+      // Do not cancel an in-flight POST merely because a setting was corrected.
+      // Never replay it after timeout, partial application, or lost response.
+      onIssued();
+      const deadline = AbortSignal.any([writeSignal, AbortSignal.timeout(8000)]);
+      acknowledged = (controls.length === 1 ? await primary.profile.send(primary.client, body, deadline) :
+        await primary.client.postCombined(body, deadline)) === true;
+    } catch { /* a lost response may still mean some or all fields applied */ }
+    if (superseded?.aborted) return 'superseded';
+    let nextReadAt = primary.now() + primary.readbackIntervalMs;
+    while (!signal.aborted && primary.now() - started < timeoutMs) {
+      const remaining = timeoutMs - (primary.now() - started);
+      await pause(Math.min(Math.max(0, nextReadAt - primary.now()), remaining));
+      if (signal.aborted || primary.now() - started >= timeoutMs) break;
+      const readStarted = primary.now();
+      try {
+        const outcomes = await read();
+        if (outcomes && plans.every(({control, entries, baseline, expected, issuedAt}) => {
+          const actual = control.current();
+          const afterSend = actual && actual.uptime - baseline.uptime > Math.floor((issuedAt - baseline.received) / 1000);
+          return outcomes.get(control) === 'fresh' && afterSend && entries.every(([field]) => control.profile.matches(actual, expected, field));
+        })) return 'confirmed';
+      } catch { /* transient errors do not extend the deadline */ }
+      finally { nextReadAt = Math.max(readStarted + primary.readbackIntervalMs, primary.now()); }
+    }
+    if (superseded?.aborted) return 'superseded';
+    return unconfirmed(acknowledged ? 'no matching controller frame within 60 seconds' : 'command not confirmed within 60 seconds');
+  } catch {
+    return superseded?.aborted ? 'superseded' : unconfirmed('readback unavailable');
+  } finally {
+    for (const control of controls) control.busy = false;
   }
 }
 
@@ -310,4 +350,4 @@ class Co2 extends VerifiedControl {
   constructor(client, device, options) { super(client, device, co2Profile, options?.range ?? defaultCo1Range, options); }
 }
 
-module.exports = { Cwu, Co1, Co2, co2ComfortField, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges, validControlBody };
+module.exports = { Cwu, Co1, Co2, co2ComfortField, minTarget, maxTarget, minComfort, maxComfort, comfortField, modes, targetCommand, comfortCommand, temperatureRanges, validControlBody, validCombinedControlBody, setCombined };

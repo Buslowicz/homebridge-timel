@@ -1,7 +1,7 @@
 'use strict';
 
 const { sensors, co2Sensor, fuelReadings, validFuelCorrection, boilerDiagnostics, cwuDiagnostics, co1Diagnostics, alarmTextMaxBytes, Readings, TimelClient, CredentialsError } = require('./telemetry');
-const { Cwu, Co1, Co2, comfortField, co2ComfortField, targetCommand, comfortCommand, modes, temperatureRanges } = require('./cwu');
+const { Cwu, Co1, Co2, comfortField, co2ComfortField, targetCommand, comfortCommand, modes, temperatureRanges, setCombined } = require('./cwu');
 const plugin = '@buslowicz/homebridge-timel';
 const alias = 'TimelReadOnly';
 const contacts = [
@@ -32,7 +32,11 @@ class Platform {
   controlReadbackUntil = 0;
   controlCharacteristics = new Map();
   pendingWrites = new Map();
-  activeWrite;
+  activeBatch;
+  controlWindowMs = 5000;
+  idleSyncDue = Infinity;
+  controlWindowUntil = 0;
+  controlNow = () => performance.now();
 
   constructor(log, config, api) {
     Object.assign(this, { log, config, api });
@@ -52,6 +56,7 @@ class Platform {
     if (co2Enabled) this.co2 = new Co2(this.client, config.controllerId, options('CO2', this.ranges.co2));
     api.on('didFinishLaunching', () => {
       this.configureSensors();
+      this.idleSyncDue = this.controlNow() + 30000;
       this.refresh();
       this.timer = setInterval(() => this.refresh(), 1000);
       // Establish fresh thermostat continuity soon after restart, without writes.
@@ -64,6 +69,7 @@ class Platform {
       this.co1?.stop();
       this.co2?.stop();
       this.pendingWrites.clear();
+      clearTimeout(this.controlFlushTimer);
       clearInterval(this.timer);
       clearTimeout(this.next);
       clearTimeout(this.controlNotifyTimer);
@@ -194,94 +200,177 @@ class Platform {
 
   async setControl(control, label, field, value, responseCharacteristic, displayValue) {
     const previous = this.pendingWrites.get(responseCharacteristic);
-    if (!this.stopped && previous?.value === displayValue) return displayValue;
+    if (!this.stopped && previous?.value === displayValue) {
+      this.resetIdleSync();
+      return displayValue;
+    }
     if (this.stopped || !control.canRequest(field, value)) {
       this.log.warn?.(`${label} ${field} command not sent: verified data or supported setting unavailable.`);
       throw this.controlUnavailable();
     }
+    const now = this.controlNow();
+    this.resetIdleSync(now);
+    const stop = field === 'DHWMode' && value === 'Stop';
+    const wasActive = this.activeBatch?.requests.includes(previous);
+    // Leading:false, trailing:true: the first new edit opens a fixed window;
+    // later edits only replace the desired value and never restart that timer.
+    let readyAt = previous && !wasActive ? previous.readyAt : this.controlWindowUntil;
+    if (!previous || wasActive) {
+      if (readyAt <= now) readyAt = this.controlWindowUntil = now + this.controlWindowMs;
+    }
     const request = { control, label, field, target: value, characteristic: responseCharacteristic,
-      value: displayValue, cancellation: new AbortController(), queuedAt: performance.now(),
+      value: displayValue, queuedAt: now, readyAt: stop ? now : readyAt,
       force: !!(previous?.force || previous?.issued), issued: false };
-    // Apple Home can turn a heater on and immediately adjust its temperature.
-    // Keep an independent desired value for each characteristic; never reject
-    // a supported target just because a different field awaits confirmation.
     this.pendingWrites.set(responseCharacteristic, request);
-    previous?.cancellation.abort();
-    // Give an explicit stop priority. Do not retry an interrupted write: its
-    // transport (if issued) still has to settle before the stop POST may run.
-    if (field === 'DHWMode' && value === 'Stop' && this.activeWrite && this.activeWrite.characteristic !== responseCharacteristic) {
-      const active = this.activeWrite;
-      if (this.pendingWrites.get(active.characteristic) === active) {
-        this.pendingWrites.delete(active.characteristic);
-        this.log.warn?.(`${active.label} ${active.field} unconfirmed: interrupted by requested CWU stop.`);
+    const batch = this.activeBatch;
+    if (batch && stop) {
+      // Stop is explicit and urgent, even while a confirmation is pending.
+      // Commands not yet issued can remain queued; never replay an issued one.
+      for (const old of batch.requests) {
+        if (batch.issued && this.pendingWrites.get(old.characteristic) === old) {
+          this.pendingWrites.delete(old.characteristic);
+          this.log.warn?.(`${old.label} ${old.field} unconfirmed: interrupted by requested CWU stop.`);
+        }
       }
-      active.cancellation.abort();
+      batch.cancel.abort();
+    } else if (batch && wasActive && (!batch.issued || batch.requests.every(old => this.pendingWrites.get(old.characteristic) !== old))) {
+      // Preserve verification of unchanged fields in an already-issued batch.
+      // A replacement may stop confirmation only when every issued field has
+      // been superseded (or no POST has gone out yet).
+      batch.cancel.abort();
     }
     this.refresh();
-    if (!this.writeInProgress) {
-      this.writeInProgress = true;
-      this.writeRevision++;
-      clearTimeout(this.next);
-      this.confirmation = this.confirmControls();
-    }
+    this.scheduleControls();
     return displayValue;
   }
 
+  resetIdleSync(now = this.controlNow()) {
+    this.idleSyncDue = now + 30000;
+    // Reset the recurring idle pull on accepted user interactions. A current
+    // read may finish; the flush cannot start a parallel read or write.
+    if (!this.polling && !this.writeInProgress) this.planPoll(30000);
+  }
+
+  pendingTarget(control) {
+    return [...this.pendingWrites.values()].find(request => request.control === control && request.field === 'DHWTempCmd');
+  }
+
+  runnableAt(request) {
+    // The panel shows combined Stop+temperature; atomic Heat+temperature is
+    // not proven. Don't enable CWU until the separately requested target is
+    // confirmed; a failed/expired target also cancels that pending activation.
+    if (request.field === 'DHWMode' && request.target === 'Still_On' && this.pendingTarget(request.control)) return Infinity;
+    return request.readyAt;
+  }
+
+  discardRequest(request, reason) {
+    if (this.pendingWrites.get(request.characteristic) !== request) return;
+    this.pendingWrites.delete(request.characteristic);
+    this.log.warn?.(`${request.label} ${request.field} unconfirmed: ${reason}.`);
+    if (request.field === 'DHWTempCmd') {
+      const heat = [...this.pendingWrites.values()].find(item => item.control === request.control && item.field === 'DHWMode' && item.target === 'Still_On');
+      if (heat) {
+        this.pendingWrites.delete(heat.characteristic);
+        this.log.warn?.('CWU DHWMode command not sent: requested target not confirmed; activation cancelled.');
+      }
+    }
+  }
+
+  scheduleControls() {
+    if (this.stopped || this.writeInProgress || this.polling) return;
+    clearTimeout(this.controlFlushTimer);
+    if (!this.pendingWrites.size) return;
+    const now = this.controlNow();
+    const nextAt = Math.min(...[...this.pendingWrites.values()].map(item => this.runnableAt(item)));
+    if (nextAt > now) {
+      this.controlFlushTimer = setTimeout(() => this.scheduleControls(), nextAt - now);
+      this.controlFlushTimer.unref?.();
+      return;
+    }
+    this.writeInProgress = true;
+    this.writeRevision++;
+    clearTimeout(this.next);
+    this.confirmation = this.confirmControls();
+  }
+
+  selectBatch() {
+    const now = this.controlNow();
+    for (const item of [...this.pendingWrites.values()]) {
+      if (now - item.queuedAt > 65000) this.discardRequest(item, 'expired before sending command');
+    }
+    const queued = [...this.pendingWrites.values()];
+    const stop = queued.find(item => item.field === 'DHWMode' && item.target === 'Stop');
+    if (stop) {
+      // Don't let any other circuit's preflight delay Stop. An explicit valid
+      // CWU target may accompany it using the confirmed panel payload shape.
+      const target = this.pendingTarget(stop.control);
+      return target ? [target, stop] : [stop];
+    }
+    const ready = queued.filter(item => this.runnableAt(item) <= now);
+    if (!ready.length) return [];
+    // CO2 combined writes were not observed; only use its existing single field.
+    if (ready[0].label === 'CO2') return [ready[0]];
+    return ready.filter(item => item.label === 'CWU' || item.label === 'CO1');
+  }
+
+  writeBatch(requests, onFrame, options) {
+    const groups = new Map();
+    for (const request of requests) {
+      if (!groups.has(request.control)) groups.set(request.control, {});
+      groups.get(request.control)[request.field] = request.target;
+    }
+    if (requests.length === 1) {
+      const { control, field, target } = requests[0];
+      return control.set(field, target, (frame, result) => onFrame(frame, new Map([[control, result]])), options);
+    }
+    return setCombined([...groups].map(([control, values]) => ({control, values})), onFrame, options);
+  }
+
   async confirmControls() {
-    // The transport remains strictly serial. Each characteristic coalesces its
-    // own corrections; a correction after a possibly issued POST must send
-    // its replacement even if the old reported value still matches.
     try {
       while (this.pendingWrites.size && !this.stopped) {
-        const queued = [...this.pendingWrites.values()];
-        const request = queued.find(item => item.field === 'DHWMode' && item.target === 'Stop') ?? queued[0];
-        const { control, label, field, target, characteristic } = request;
-        if (performance.now() - request.queuedAt > 65000) {
-          this.pendingWrites.delete(characteristic);
-          this.log.warn?.(`${label} ${field} unconfirmed: expired before sending command.`);
-          this.refresh();
-          continue;
-        }
-        this.activeWrite = request;
+        const requests = this.selectBatch();
+        if (!requests.length) break;
+        const batch = { requests, issued: false, cancel: new AbortController() };
+        this.activeBatch = batch;
         let outcome;
         try {
-          outcome = await control.set(field, target, (frame, result) => {
+          outcome = await this.writeBatch(requests, (frame, outcomes) => {
             if (this.stopped) return;
-            if (result === 'fresh') this.readings.accept(frame, performance.now());
-            if (result === 'fresh' || result === 'seed' || result === 'discontinuity' || result === 'invalid') {
+            const results = [...outcomes.values()];
+            if (results.includes('fresh')) { this.readings.accept(frame, performance.now()); this.delay = 30000; }
+            if (results.some(result => ['fresh','seed','discontinuity','invalid'].includes(result))) {
               for (const other of [this.cwu, this.co1, this.co2]) {
-                if (other && other !== control) other.observe(frame);
+                if (other && !outcomes.has(other)) other.observe(frame);
               }
             }
             this.refresh();
           }, {
-            superseded: request.cancellation.signal, force: request.force,
-            onIssued: () => { request.issued = true; },
+            superseded: batch.cancel.signal, force: requests.some(request => request.force),
+            onIssued: () => { batch.issued = true; for (const request of requests) request.issued = true; },
             timeoutMs: 60000,
           });
-        } catch {
-          outcome = 'unconfirmed';
+        } catch { outcome = 'unconfirmed'; }
+        this.activeBatch = undefined;
+        for (const request of requests) {
+          if (this.pendingWrites.get(request.characteristic) !== request) continue;
+          if (outcome === 'superseded' && !batch.issued && !this.stopped) continue;
+          if (outcome === 'confirmed') {
+            this.pendingWrites.delete(request.characteristic);
+            this.log.info?.(`${request.label} ${request.field} confirmed by controller.`);
+          } else this.discardRequest(request, request.control.reason ?? 'no confirmed readback');
         }
-        this.activeWrite = undefined;
-        if (this.pendingWrites.get(characteristic) !== request) continue;
-        if (!this.stopped) {
-          if (outcome === 'confirmed') this.log.info?.(`${label} ${field} confirmed by controller.`);
-          else this.log.warn?.(`${label} ${field} unconfirmed: ${control.reason ?? 'no confirmed readback'}.`);
-        }
-        this.pendingWrites.delete(characteristic);
         this.refresh();
       }
     } finally {
-      this.activeWrite = undefined;
-      this.pendingWrites.clear();
+      this.activeBatch = undefined;
       this.writeInProgress = false;
       if (!this.stopped) {
         this.controlReadbackUntil = 0;
         this.refresh();
         this.notifyControlReadback();
-        clearTimeout(this.next);
-        this.next = setTimeout(() => void this.poll(), 30000);
-        this.next.unref?.();
+        this.planPoll(30000);
+        this.scheduleControls();
       }
     }
   }
@@ -491,6 +580,18 @@ class Platform {
     }
   }
 
+  planPoll(delay) {
+    clearTimeout(this.next);
+    // A due idle sync should start promptly after the serial write settles;
+    // don't break ordinary telemetry or the network-failure backoff.
+    const now = this.controlNow();
+    const idle = this.pendingWrites.size ? Infinity : this.idleSyncDue;
+    const wait = this.delay > 30000 ? Math.max(delay, this.delay) : Math.max(0, Math.min(delay, idle - now));
+    this.nextPollDue = now + wait;
+    this.next = setTimeout(() => void this.poll(), wait);
+    this.next.unref?.();
+  }
+
   async poll() {
     if (this.polling || this.stopped || this.writeInProgress) return;
     this.polling = true;
@@ -502,7 +603,11 @@ class Platform {
       if (!this.writeInProgress && revision === this.writeRevision) {
         this.readings.accept(frame, now);
         const outcomes = [this.cwu, this.co1, this.co2].map(control => control?.observe(frame));
-        if (now < this.controlReadbackUntil && outcomes.includes('fresh')) this.notifyControlReadback();
+        const idle = !this.pendingWrites.size && this.controlNow() >= this.idleSyncDue;
+        const reports = [this.cwu, this.co1, this.co2].filter(Boolean);
+        const complete = reports.every(control => !!control.reported());
+        if (idle) this.idleSyncDue = this.controlNow() + 30000;
+        if ((idle && complete) || (now < this.controlReadbackUntil && outcomes.includes('fresh'))) this.notifyControlReadback();
       }
       this.delay = 30000;
     } catch (error) {
@@ -514,12 +619,11 @@ class Platform {
       this.polling = false;
     }
     this.refresh();
+    this.scheduleControls();
     if (this.writeInProgress || this.stopped) return;
-    clearTimeout(this.next);
     const resync = performance.now() < this.controlReadbackUntil;
     // The short reconciliation window is read-only and still respects failures/backoff.
-    this.next = setTimeout(() => void this.poll(), resync && this.delay === 30000 ? 2000 : this.delay);
-    this.next.unref?.();
+    this.planPoll(resync && this.delay === 30000 ? 2000 : this.delay);
   }
 }
 
